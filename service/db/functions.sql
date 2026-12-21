@@ -2,10 +2,40 @@
 -- with ad hoc SQL. Every function uses "create or replace", so you can apply
 -- this file again to a database that already has them.
 
+-- Starts the given jobs for p_owner. This is the only statement that turns a
+-- job into a running one, and it rechecks that each job can still be claimed:
+-- it's queued, or it's running and its lease expired (its worker died). When
+-- another transaction holds a row, the update waits for it and then checks the
+-- new state of the row, so two workers never start the same job.
+create or replace function start_jobs(p_ids uuid[], p_owner text, p_lease interval)
+returns setof requests
+language sql
+as $$
+  update requests r
+  set status = 'running',
+      lease_owner = p_owner,
+      lease_expires_at = now() + p_lease,
+      started_at = coalesce(r.started_at, now()),
+      attempts = r.attempts + 1
+  where r.id = any(p_ids)
+    and (r.status = 'queued'
+         or (r.status = 'running' and r.lease_expires_at < now()))
+  returning r.*;
+$$;
+
+-- The signature of claim_jobs gained a parameter, and "create or replace"
+-- can't change a signature. Dropping the old one keeps this file safe to
+-- apply again.
+drop function if exists claim_jobs(text, integer, interval);
+
 -- Claims up to p_limit jobs: queued ones, and running ones whose lease
--- expired (their worker died). SKIP LOCKED lets workers claim in parallel
--- without waiting on each other.
-create or replace function claim_jobs(p_owner text, p_limit integer, p_lease interval)
+-- expired. SKIP LOCKED lets workers claim in parallel without waiting on each
+-- other. With p_min_queued_age, a queued job is claimed only after it has
+-- waited that long: the "cdc" transport uses this as its safety net, so that
+-- it picks up only the jobs that Kafka didn't bring in time.
+create or replace function claim_jobs(
+  p_owner text, p_limit integer, p_lease interval,
+  p_min_queued_age interval default '0 seconds')
 returns setof requests
 language sql
 as $$
@@ -17,7 +47,7 @@ as $$
   ),
   queued as (
     select id from requests
-    where status = 'queued'
+    where status = 'queued' and created_at <= now() - p_min_queued_age
     order by id limit p_limit
     for update skip locked
   ),
@@ -27,15 +57,17 @@ as $$
     ) candidates
     order by id limit p_limit
   )
-  update requests r
-  set status = 'running',
-      lease_owner = p_owner,
-      lease_expires_at = now() + p_lease,
-      started_at = coalesce(r.started_at, now()),
-      attempts = r.attempts + 1
-  from picked
-  where r.id = picked.id
-  returning r.*;
+  select * from start_jobs(array(select id from picked), p_owner, p_lease);
+$$;
+
+-- Claims one job by id: the "cdc" transport calls this for each Kafka message.
+-- Returns nothing when the job is already finished or another worker holds a
+-- live lease on it, which makes a message that arrives twice or late harmless.
+create or replace function claim_job_by_id(p_id uuid, p_owner text, p_lease interval)
+returns setof requests
+language sql
+as $$
+  select * from start_jobs(array[p_id], p_owner, p_lease);
 $$;
 
 -- Saves a result and, in the same transaction, creates the callback to send.

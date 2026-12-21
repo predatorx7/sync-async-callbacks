@@ -3,12 +3,18 @@
 Run it with ``python -m callbacks.workers.compute``. Any number of copies can
 run at the same time. A job is held under a lease, so a job whose worker dies
 is claimed again by another worker once the lease expires.
+
+The ``job_transport`` setting decides how the worker learns about jobs: it
+polls Postgres (``pg``), or it consumes a Kafka topic (``cdc``, in
+``compute_kafka``). Claiming, running, and saving a job is the same code in both.
 """
 
 import asyncio
+import contextlib
 import time
 from concurrent.futures import Executor
 from typing import Any, LiteralString
+from uuid import UUID
 
 import psycopg
 from opentelemetry.trace import StatusCode
@@ -34,6 +40,17 @@ from callbacks.workers.runtime import (
 
 IDLE_SLEEP_S = 0.1
 ERROR_SLEEP_S = 1.0
+OUTBOX_RETENTION_H = 24
+OUTBOX_CLEANUP_INTERVAL_S = 600.0
+
+_CLAIM_BATCH: LiteralString = """
+select id, text, salt, iterations, attempts, traceparent
+from claim_jobs(%s, %s, make_interval(secs => %s), make_interval(secs => %s))
+"""
+_CLAIM_BY_ID: LiteralString = """
+select id, text, salt, iterations, attempts, traceparent
+from claim_job_by_id(%s, %s, make_interval(secs => %s))
+"""
 
 log = get_logger("compute")
 
@@ -58,30 +75,85 @@ class ComputeWorker:
         self._executor = executor
         self._settings = settings
         self._owner = owner
-        self._slots = work.worker_count()
+        # One permit per executor slot. A claim takes its permits before it
+        # asks Postgres, so claims that run at the same time can't start more
+        # jobs than there are slots. A permit goes back when its job ends.
+        self._slots = asyncio.Semaphore(work.worker_count())
         self._in_flight: set[asyncio.Task[None]] = set()
 
-    async def step(self) -> int:
+    @property
+    def full(self) -> bool:
+        """Whether every slot is taken, by a running job or by a claim in progress."""
+        return self._slots.locked()
+
+    async def step(self, min_queued_age_s: float = 0.0) -> int:
         """Claims one batch and starts it. Returns the number of jobs claimed.
 
         The worker claims only what the executor can start at once. A claimed
         job that waits in a local queue would burn its lease while it waits.
+
+        Args:
+            min_queued_age_s: Leaves a queued job alone until it has waited this
+                long. Jobs whose lease expired are claimed either way.
         """
-        free = self._slots - len(self._in_flight)
-        if free <= 0:
+        wanted = 0
+        while wanted < self._settings.job_batch and not self._slots.locked():
+            await self._slots.acquire()  # Returns at once: a slot is free.
+            wanted += 1
+        if wanted == 0:
             return 0
-        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                "select id, text, salt, iterations, attempts, traceparent"
-                " from claim_jobs(%s, %s, make_interval(secs => %s))",
-                (self._owner, min(free, self._settings.job_batch), self._settings.job_lease_s),
+        jobs: list[dict[str, Any]] = []
+        try:
+            jobs = await self._claim(
+                _CLAIM_BATCH,
+                (self._owner, wanted, self._settings.job_lease_s, min_queued_age_s),
             )
-            jobs = await cur.fetchall()
+        finally:
+            for _ in range(wanted - len(jobs)):
+                self._slots.release()
         for job in jobs:
-            task = asyncio.create_task(self._run_job(job))
-            self._in_flight.add(task)
-            task.add_done_callback(self._in_flight.discard)
+            self._start(job)
         return len(jobs)
+
+    async def claim_by_id(self, request_id: UUID) -> asyncio.Task[None] | None:
+        """Claims one job and starts it. Returns its task, or None if there's nothing to do.
+
+        There's nothing to do when the job is finished or another worker holds
+        a live lease on it. When every slot is busy, this waits for one first.
+        """
+        await self._slots.acquire()
+        jobs: list[dict[str, Any]] = []
+        try:
+            jobs = await self._claim(
+                _CLAIM_BY_ID, (request_id, self._owner, self._settings.job_lease_s)
+            )
+        finally:
+            if not jobs:
+                self._slots.release()
+        return self._start(jobs[0]) if jobs else None
+
+    async def wait_for_slot(self, timeout_s: float | None = None) -> None:
+        """Returns when a slot is free, or when the timeout passes."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(timeout_s):
+                await self._slots.acquire()
+                self._slots.release()
+
+    async def _claim(self, query: LiteralString, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(query, params)
+            return await cur.fetchall()
+
+    def _start(self, job: dict[str, Any]) -> asyncio.Task[None]:
+        """Starts a claimed job in the slot that its claim took."""
+        task = asyncio.create_task(self._run_job(job))
+        self._in_flight.add(task)
+        task.add_done_callback(self._free_slot)
+        return task
+
+    def _free_slot(self, task: asyncio.Task[None]) -> None:
+        self._in_flight.discard(task)
+        self._slots.release()
 
     async def drain(self) -> None:
         """Waits for every job that has started."""
@@ -91,9 +163,9 @@ class ComputeWorker:
     async def run(self, stop: asyncio.Event) -> None:
         """Claims and runs jobs until ``stop`` is set, then finishes what started."""
         while not stop.is_set():
-            if len(self._in_flight) >= self._slots:
+            if self.full:
                 # Every slot is busy: wait for a job to finish, not for a timer.
-                await asyncio.wait(self._in_flight, return_when=asyncio.FIRST_COMPLETED)
+                await self.wait_for_slot()
                 continue
             try:
                 claimed = await self.step()
@@ -159,13 +231,35 @@ class ComputeWorker:
         return await retry_write(write)
 
 
+async def delete_old_outbox_rows(pool: AsyncConnectionPool) -> None:
+    """Deletes outbox rows that Debezium read long ago.
+
+    A row has done its job once it's in the write-ahead log. The rows stay for
+    a day so that Debezium can take a new snapshot after it loses its place.
+    Debezium is configured to ignore deletes, so this publishes nothing.
+    """
+    async with pool.connection() as conn:
+        await conn.execute(
+            "delete from outbox where created_at < now() - make_interval(hours => %s)",
+            (OUTBOX_RETENTION_H,),
+        )
+
+
 async def publish_gauges_until(
     stop: asyncio.Event, pool: AsyncConnectionPool, redis: Redis, interval_s: float
 ) -> None:
-    """Publishes the queue gauges on an interval until ``stop`` is set."""
+    """Publishes the queue gauges on an interval until ``stop`` is set.
+
+    The same loop trims the outbox, far less often. With the ``pg`` transport
+    the outbox is empty and the delete finds nothing.
+    """
+    next_cleanup = 0.0
     while not stop.is_set():
         try:
             await publish_gauges(pool, redis)
+            if time.monotonic() >= next_cleanup:
+                await delete_old_outbox_rows(pool)
+                next_cleanup = time.monotonic() + OUTBOX_CLEANUP_INTERVAL_S
         except (psycopg.Error, PoolTimeout, RedisError, OSError) as exc:
             log.warning("gauges_failed", error=type(exc).__name__)
         await sleep_until_stop(stop, interval_s)
@@ -182,12 +276,20 @@ async def main() -> None:
     await pool.open()
     redis = create_redis(settings)
     executor = work.create_executor()
-    log.info("worker_started", owner=owner, slots=work.worker_count())
+    log.info(
+        "worker_started", owner=owner, slots=work.worker_count(), transport=settings.job_transport
+    )
     try:
         worker = ComputeWorker(pool, executor, settings, owner)
+        if settings.job_transport == "cdc":
+            # Imported here so that the default transport never loads the Kafka client.
+            from callbacks.workers.compute_kafka import run_cdc
+
+            jobs = run_cdc(worker, settings, stop)
+        else:
+            jobs = worker.run(stop)
         await asyncio.gather(
-            worker.run(stop),
-            publish_gauges_until(stop, pool, redis, settings.gauge_interval_s),
+            jobs, publish_gauges_until(stop, pool, redis, settings.gauge_interval_s)
         )
     finally:
         executor.shutdown(wait=True)

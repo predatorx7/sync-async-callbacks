@@ -87,3 +87,17 @@ create table delivery_attempts (
 );
 
 create index delivery_attempts_by_request on delivery_attempts (request_id, attempt_no);
+
+-- The transactional outbox of the "cdc" job transport. The API inserts one row
+-- in the same statement that inserts the request, so a job is announced if and
+-- only if it's stored. Debezium reads the inserts from the write-ahead log and
+-- publishes them to Kafka. Nothing reads this table with a query. The compute
+-- worker deletes rows that are more than 24 hours old.
+create table outbox (
+  id          bigint generated always as identity primary key,
+  request_id  uuid not null references requests (id),
+  created_at  timestamptz not null default now()
+);
+
+-- The only table that Debezium's replication slot decodes.
+create publication outbox_pub for table outbox;

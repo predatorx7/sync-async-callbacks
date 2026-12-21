@@ -1,6 +1,7 @@
 """All settings, read from environment variables. This is the only place limits live."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -49,6 +50,15 @@ class Settings(BaseSettings):
     job_batch: int = 10
     job_lease_s: int = 60
     job_max_attempts: int = 5
+    # How a queued job reaches the compute worker. "pg": the worker polls the
+    # requests table. "cdc": the API also writes an outbox row, Debezium
+    # publishes it to Kafka, and the worker consumes the topic.
+    job_transport: Literal["pg", "cdc"] = "pg"
+    kafka_bootstrap_servers: str = "localhost:9092"
+    # "cdc" only: a job that is still queued after this long is claimed from
+    # Postgres directly, so a stalled Debezium or Kafka delays jobs but never
+    # strands them.
+    cdc_fallback_after_s: float = 30.0
 
     # Delivery worker
     delivery_concurrency: int = 100

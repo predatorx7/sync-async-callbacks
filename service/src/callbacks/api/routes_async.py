@@ -12,6 +12,7 @@ from callbacks.api.problems import FieldError, ProblemError, problem_responses
 from callbacks.api.resources import Res, Row, fetch_one
 from callbacks.api.schemas import Accepted, AsyncRequest
 from callbacks.core import work
+from callbacks.core.config import get_settings
 from callbacks.core.telemetry import current_traceparent
 from callbacks.core.url_guard import CallbackUrlError, ParsedCallbackUrl, parse_callback_url
 
@@ -30,6 +31,20 @@ values
 on conflict (api_key_id, idempotency_key) where idempotency_key is not null do nothing
 returning id, mode, status, created_at
 """
+
+# The "cdc" job transport: the same statement also writes the outbox row that
+# Debezium publishes to Kafka. One statement is atomic, so a job is never
+# stored without being announced, or announced without being stored.
+_INSERT_JOB_WITH_OUTBOX = (
+    "with job as ("  # noqa: S608 (both parts are constants)
+    + _INSERT_JOB
+    + """),
+announced as (
+  insert into outbox (request_id) select id from job
+)
+select id, mode, status, created_at from job
+"""
+)
 
 _SELECT_BY_IDEMPOTENCY_KEY = """
 select id, mode, status, created_at, input_hmac
@@ -134,7 +149,8 @@ async def run_async(
             return _replay(existing, input_hmac, response)
     await admit(res, caller)
 
-    row = await fetch_one(res.pool, _INSERT_JOB, params)
+    cdc = get_settings().job_transport == "cdc"
+    row = await fetch_one(res.pool, _INSERT_JOB_WITH_OUTBOX if cdc else _INSERT_JOB, params)
     if row is None:
         existing = await fetch_one(res.pool, _SELECT_BY_IDEMPOTENCY_KEY, params)
         return _replay(existing, input_hmac, response)

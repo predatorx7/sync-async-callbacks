@@ -4,6 +4,8 @@
 # Also send traces and metrics to a local Grafana (http://localhost:3000):
 #   OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318 \
 #     docker compose --profile load --profile observability up --build
+# Move jobs through Debezium and Kafka instead of polling Postgres:
+#   JOB_TRANSPORT=cdc docker compose --profile load --profile cdc up --build
 
 # Every published port is bound to 127.0.0.1, so nothing here is reachable
 # from another machine.
@@ -14,6 +16,9 @@ x-service: &service
   environment:
     DATABASE_URL: postgresql://callbacks:callbacks@postgres:5432/callbacks
     REDIS_URL: redis://redis:6379/0
+    # "pg" (the default) or "cdc". Kafka is contacted only with "cdc".
+    JOB_TRANSPORT: ${JOB_TRANSPORT:-pg}
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     # Telemetry is off while this is empty, which is the default.
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   depends_on:
@@ -29,6 +34,10 @@ services:
       POSTGRES_USER: callbacks
       POSTGRES_PASSWORD: callbacks
       POSTGRES_DB: callbacks
+    # Logical decoding is what Debezium reads (the "cdc" profile). The cap on
+    # slot retention means a reader that stalls loses its slot instead of
+    # filling the disk with write-ahead log.
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=1GB"]
     volumes:
       - ./service/db/ddl.sql:/docker-entrypoint-initdb.d/01-ddl.sql:ro
       - ./service/db/functions.sql:/docker-entrypoint-initdb.d/02-functions.sql:ro
@@ -74,6 +83,49 @@ services:
     volumes:
       - ./load/results:/results
 
+  # One Kafka node that is both broker and controller (KRaft). Only the other
+  # containers reach it; no port is published.
+  kafka:
+    profiles: [cdc]
+    image: apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # One node can hold only one replica of the internal topics.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The "jobs" topic is created on first use, with this many partitions.
+      KAFKA_NUM_PARTITIONS: 12
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    restart: unless-stopped
+
+  # Reads the outbox table from the Postgres write-ahead log and publishes
+  # each new row to the Kafka topic "jobs". See cdc/application.properties.
+  debezium:
+    profiles: [cdc]
+    image: quay.io/debezium/server:3.8.0.Final
+    volumes:
+      - ./cdc/application.properties:/debezium/config/application.properties:ro
+      - debezium-data:/debezium/data
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+    restart: unless-stopped
+
   # Grafana with Tempo (traces) and Prometheus (metrics) behind one OTLP
   # endpoint, for local use. Nothing is kept when the container is removed.
   lgtm:
@@ -86,3 +138,5 @@ services:
 
 volumes:
   pgdata:
+  kafka-data:
+  debezium-data:

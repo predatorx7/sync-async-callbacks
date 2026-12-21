@@ -1,10 +1,13 @@
-.PHONY: up down logs demo check test load load-spike report openapi
+.PHONY: up up-cdc down logs demo check test load load-spike report openapi
 
 up:            ## Build and start the API, both workers, Postgres, and Redis.
 	docker compose --profile load up --build -d
 
+up-cdc:        ## Like up, but jobs travel through Debezium and Kafka (JOB_TRANSPORT=cdc).
+	JOB_TRANSPORT=cdc docker compose --profile cdc --profile load up --build -d
+
 down:          ## Stop everything and delete the data.
-	docker compose --profile load down -v
+	docker compose --profile load --profile cdc --profile observability down -v
 
 logs:          ## Follow the logs of the API and the workers.
 	docker compose logs -f api compute-worker delivery-worker
