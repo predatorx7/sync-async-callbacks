@@ -9,6 +9,7 @@ from callbacks.api.auth import ApiKey
 from callbacks.api.problems import ProblemError
 from callbacks.api.resources import Resources
 from callbacks.core.logging import get_logger
+from callbacks.core.telemetry import count_refusal
 
 log = get_logger(__name__)
 
@@ -70,6 +71,7 @@ async def enforce_rate_limit(res: Resources, key: ApiKey) -> None:
 
 
 def _rate_limited(key: ApiKey, retry_after_s: int) -> ProblemError:
+    count_refusal("rate_limited")
     return ProblemError(
         429,
         "rate-limited",

@@ -13,6 +13,11 @@ dependencies = [
   "pydantic-settings>=2.7",
   "scalar-fastapi>=1.15.0",
   "yarl>=1.25.1",
+  "opentelemetry-sdk>=1.46.2",
+  "opentelemetry-exporter-otlp-proto-http>=1.46.2",
+  "opentelemetry-instrumentation-fastapi>=0.67b2",
+  "opentelemetry-instrumentation-psycopg>=0.67b2",
+  "confluent-kafka>=2.16.2",
 ]
 
 [dependency-groups]

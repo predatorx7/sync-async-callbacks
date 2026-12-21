@@ -6,10 +6,12 @@ is claimed again by another worker once the lease expires.
 """
 
 import asyncio
+import time
 from concurrent.futures import Executor
 from typing import Any, LiteralString
 
 import psycopg
+from opentelemetry.trace import StatusCode
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
@@ -21,6 +23,7 @@ from callbacks.core.config import Settings, check_startup_settings, get_settings
 from callbacks.core.db import create_pool
 from callbacks.core.logging import configure_logging, get_logger
 from callbacks.core.redis_client import create_redis
+from callbacks.core.telemetry import configure_telemetry, job_duration, parent_context, tracer
 from callbacks.workers.gauges import publish_gauges
 from callbacks.workers.runtime import (
     retry_write,
@@ -69,7 +72,7 @@ class ComputeWorker:
             return 0
         async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                "select id, text, salt, iterations, attempts"
+                "select id, text, salt, iterations, attempts, traceparent"
                 " from claim_jobs(%s, %s, make_interval(secs => %s))",
                 (self._owner, min(free, self._settings.job_batch), self._settings.job_lease_s),
             )
@@ -109,10 +112,16 @@ class ComputeWorker:
         expires, a worker claims it again, which counts as another attempt.
         After ``job_max_attempts`` attempts the job is failed for good.
         """
-        try:
-            await self._process(job)
-        except Exception as exc:  # One bad job must not stop the worker.
-            log.error("job_error", request_id=str(job["id"]), error=type(exc).__name__)
+        with tracer.start_as_current_span(
+            "job.run",
+            context=parent_context(job["traceparent"]),
+            attributes={"request.id": str(job["id"])},
+        ) as span:
+            try:
+                await self._process(job)
+            except Exception as exc:  # One bad job must not stop the worker.
+                span.set_status(StatusCode.ERROR, type(exc).__name__)
+                log.error("job_error", request_id=str(job["id"]), error=type(exc).__name__)
 
     async def _process(self, job: dict[str, Any]) -> None:
         request_id = job["id"]
@@ -126,9 +135,11 @@ class ComputeWorker:
             )
             return
         loop = asyncio.get_running_loop()
+        started = time.monotonic()
         digest_hex = await loop.run_in_executor(
             self._executor, work.derive, job["text"], job["salt"], job["iterations"]
         )
+        job_duration.record(time.monotonic() - started, {"mode": "async"})
         changed = await self._finish(
             "select complete_job(%s, %s) as changed", request_id, digest_hex
         )
@@ -162,6 +173,7 @@ async def publish_gauges_until(
 
 async def main() -> None:
     configure_logging()
+    configure_telemetry("callbacks-compute", sample_root_spans=False)
     settings = get_settings()
     check_startup_settings(settings)
     owner = worker_owner()

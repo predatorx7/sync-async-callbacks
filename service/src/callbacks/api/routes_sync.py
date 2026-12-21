@@ -13,6 +13,7 @@ from callbacks.api.resources import Res, Resources
 from callbacks.api.schemas import SyncRequest, SyncResult
 from callbacks.core import work
 from callbacks.core.config import get_settings
+from callbacks.core.telemetry import count_refusal, job_duration
 
 router = APIRouter(tags=["Work"])
 
@@ -44,6 +45,7 @@ async def _derive_in_slot(res: Resources, body: SyncRequest) -> str:
         async with asyncio.timeout(get_settings().sync_slot_wait_s):
             await res.sync_slots.acquire()
     except TimeoutError:
+        count_refusal("sync_busy")
         raise ProblemError(
             503,
             "sync-capacity-exceeded",
@@ -55,7 +57,10 @@ async def _derive_in_slot(res: Resources, body: SyncRequest) -> str:
         res.executor, work.derive, body.text, body.salt, body.iterations
     )
     future.add_done_callback(lambda _: res.sync_slots.release())
-    return await future
+    started = time.monotonic()
+    digest_hex = await future
+    job_duration.record(time.monotonic() - started, {"mode": "sync"})
+    return digest_hex
 
 
 @router.post(

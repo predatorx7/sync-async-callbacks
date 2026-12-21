@@ -1,6 +1,9 @@
 # Start everything:            docker compose up --build
 # Also start the load-test callback receiver:
 #                              docker compose --profile load up --build
+# Also send traces and metrics to a local Grafana (http://localhost:3000):
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318 \
+#     docker compose --profile load --profile observability up --build
 
 # Every published port is bound to 127.0.0.1, so nothing here is reachable
 # from another machine.
@@ -11,6 +14,8 @@ x-service: &service
   environment:
     DATABASE_URL: postgresql://callbacks:callbacks@postgres:5432/callbacks
     REDIS_URL: redis://redis:6379/0
+    # Telemetry is off while this is empty, which is the default.
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   depends_on:
     postgres: {condition: service_healthy}
     redis: {condition: service_healthy}
@@ -68,6 +73,16 @@ services:
       WEBHOOK_SECRETS: whsec_ZGVtby1zZWNyZXQtb25l,whsec_ZGVtby1zZWNyZXQtdHdv,whsec_bG9hZC1zZWNyZXQ=
     volumes:
       - ./load/results:/results
+
+  # Grafana with Tempo (traces) and Prometheus (metrics) behind one OTLP
+  # endpoint, for local use. Nothing is kept when the container is removed.
+  lgtm:
+    profiles: [observability]
+    image: grafana/otel-lgtm
+    ports: ["127.0.0.1:3000:3000"]
+    volumes:
+      - ./observability/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/callbacks.yaml:ro
+      - ./observability/callbacks-dashboard.json:/otel-lgtm/callbacks-dashboard.json:ro
 
 volumes:
   pgdata:

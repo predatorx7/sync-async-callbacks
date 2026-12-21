@@ -12,6 +12,7 @@ from callbacks.api.problems import FieldError, ProblemError, problem_responses
 from callbacks.api.resources import Res, Row, fetch_one
 from callbacks.api.schemas import Accepted, AsyncRequest
 from callbacks.core import work
+from callbacks.core.telemetry import current_traceparent
 from callbacks.core.url_guard import CallbackUrlError, ParsedCallbackUrl, parse_callback_url
 
 router = APIRouter(tags=["Work"])
@@ -22,10 +23,10 @@ router = APIRouter(tags=["Work"])
 _INSERT_JOB = """
 insert into requests
   (api_key_id, mode, status, input_hmac, text, salt, iterations,
-   callback_url, callback_host, idempotency_key)
+   callback_url, callback_host, idempotency_key, traceparent)
 values
   (%(api_key_id)s, 'async', 'queued', %(input_hmac)s, %(text)s, %(salt)s, %(iterations)s,
-   %(callback_url)s, %(callback_host)s, %(idempotency_key)s)
+   %(callback_url)s, %(callback_host)s, %(idempotency_key)s, %(traceparent)s)
 on conflict (api_key_id, idempotency_key) where idempotency_key is not null do nothing
 returning id, mode, status, created_at
 """
@@ -122,6 +123,8 @@ async def run_async(
         "callback_url": url.url,
         "callback_host": url.host,
         "idempotency_key": idempotency_key,
+        # The workers continue this request's trace from the saved context.
+        "traceparent": current_traceparent(),
     }
     # A retry of a request that was already accepted adds no work, so it gets
     # its answer before admission. A busy queue must not turn it into a 429.

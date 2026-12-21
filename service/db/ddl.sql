@@ -33,6 +33,7 @@ create table requests (
   callback_url      text,
   callback_host     text,
   idempotency_key   text,
+  traceparent       text,             -- W3C trace context of the accepting request
   digest_hex        text,
   error             jsonb,
   attempts          integer not null default 0,

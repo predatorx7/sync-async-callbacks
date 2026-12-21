@@ -14,6 +14,7 @@ from typing import Any
 
 import aiohttp
 import psycopg
+from opentelemetry.trace import SpanKind, StatusCode
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
@@ -22,6 +23,13 @@ from callbacks.core.config import Settings, check_startup_settings, get_settings
 from callbacks.core.db import create_pool
 from callbacks.core.logging import configure_logging, get_logger
 from callbacks.core.signing import sign
+from callbacks.core.telemetry import (
+    configure_telemetry,
+    delivery_attempts,
+    inject_traceparent,
+    parent_context,
+    tracer,
+)
 from callbacks.core.url_guard import (
     BlockedAddressError,
     CallbackUrlError,
@@ -212,37 +220,53 @@ class DeliveryWorker:
         started_at = datetime.now(UTC)
         started = time.monotonic()
         request = await self._load_request(request_id)
-        try:
-            result = await self._send(request)
-        except Exception as exc:
-            # A send that fails in a way nobody planned for is still an attempt.
-            # Recording it as a retry lets the attempt limit and the deadline end
-            # the delivery. Dropping it would repeat the same failure every lease.
-            log.error("send_error", request_id=str(request_id), error=type(exc).__name__)
-            result = SendResult(None, "internal_error", retryable=True)
-        duration_ms = int((time.monotonic() - started) * 1000)
+        # The span never records an exception: its text can hold a resolved address.
+        with tracer.start_as_current_span(
+            "callback.attempt",
+            context=parent_context(request["traceparent"]),
+            kind=SpanKind.CLIENT,
+            attributes={"request.id": str(request_id), "attempt.number": delivery["attempt_count"]},
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                result = await self._send(request)
+            except Exception as exc:
+                # A send that fails in a way nobody planned for is still an attempt.
+                # Recording it as a retry lets the attempt limit and the deadline end
+                # the delivery. Dropping it would repeat the same failure every lease.
+                log.error("send_error", request_id=str(request_id), error=type(exc).__name__)
+                result = SendResult(None, "internal_error", retryable=True)
+            duration_ms = int((time.monotonic() - started) * 1000)
 
-        outcome, error_kind, next_attempt_at = self._decide(result, delivery)
-        recorded = await self._record(
-            request_id,
-            outcome,
-            started_at,
-            duration_ms,
-            result.http_status,
-            error_kind,
-            next_attempt_at,
-        )
-        # False means this worker no longer held the lease: another worker owns the
-        # callback now, or an earlier try of this write went through.
-        log.info(
-            "delivery_attempt" if recorded else "delivery_lease_lost",
-            request_id=str(request_id),
-            attempt=delivery["attempt_count"],
-            outcome=outcome,
-            http_status=result.http_status,
-            error_kind=error_kind,
-            duration_ms=duration_ms,
-        )
+            outcome, error_kind, next_attempt_at = self._decide(result, delivery)
+            span.set_attribute("callback.outcome", outcome)
+            metric_attributes = {"outcome": outcome}
+            if error_kind is not None:
+                span.set_attribute("error.kind", error_kind)
+                span.set_status(StatusCode.ERROR, error_kind)
+                metric_attributes["error_kind"] = error_kind
+            delivery_attempts.add(1, metric_attributes)
+            recorded = await self._record(
+                request_id,
+                outcome,
+                started_at,
+                duration_ms,
+                result.http_status,
+                error_kind,
+                next_attempt_at,
+            )
+            # False means this worker no longer held the lease: another worker owns the
+            # callback now, or an earlier try of this write went through.
+            log.info(
+                "delivery_attempt" if recorded else "delivery_lease_lost",
+                request_id=str(request_id),
+                attempt=delivery["attempt_count"],
+                outcome=outcome,
+                http_status=result.http_status,
+                error_kind=error_kind,
+                duration_ms=duration_ms,
+            )
 
     def _decide(
         self, result: SendResult, delivery: dict[str, Any]
@@ -282,6 +306,7 @@ class DeliveryWorker:
             "webhook-timestamp": str(timestamp),
             "webhook-signature": sign(request["webhook_secret"], message_id, timestamp, body),
         }
+        inject_traceparent(headers)
         status: int | None = None
         retry_after: str | None = None
         try:
@@ -311,7 +336,7 @@ class DeliveryWorker:
         async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 "select r.id, r.status, r.digest_hex, r.iterations, r.error, r.callback_url,"
-                " r.created_at, r.finished_at, k.webhook_secret, k.revoked_at"
+                " r.created_at, r.finished_at, r.traceparent, k.webhook_secret, k.revoked_at"
                 " from requests r join api_keys k on k.id = r.api_key_id where r.id = %s",
                 (request_id,),
             )
@@ -361,6 +386,7 @@ def _timestamp(value: datetime) -> str:
 
 async def main() -> None:
     configure_logging()
+    configure_telemetry("callbacks-delivery", sample_root_spans=False)
     settings = get_settings()
     check_startup_settings(settings)
     owner = worker_owner()

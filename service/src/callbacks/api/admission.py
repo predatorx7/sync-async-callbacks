@@ -19,6 +19,7 @@ from callbacks.api.resources import Resources, fetch_one
 from callbacks.core.config import get_settings
 from callbacks.core.gauges import OLDEST_QUEUED_AGE_KEY, OLDEST_QUEUED_AGE_SQL, outstanding_key
 from callbacks.core.logging import get_logger
+from callbacks.core.telemetry import count_refusal
 
 log = get_logger(__name__)
 
@@ -75,6 +76,7 @@ async def admit(res: Resources, key: ApiKey) -> None:
         age = await _queue_age_from_postgres(res)
 
     if age is not None and age > target:
+        count_refusal("queue_delay")
         retry_after = min(_MAX_RETRY_AFTER_S, max(1, math.ceil(age - target)))
         raise ProblemError(
             429,
@@ -86,6 +88,7 @@ async def admit(res: Resources, key: ApiKey) -> None:
         )
 
     if outstanding is not None and outstanding >= key.max_outstanding:
+        count_refusal("caller_quota")
         raise ProblemError(
             429,
             "too-many-outstanding",

@@ -1,0 +1,8 @@
+# Tells Grafana in the lgtm container to load the dashboard next to this file.
+apiVersion: 1
+
+providers:
+  - name: "Callbacks"
+    type: file
+    options:
+      path: /otel-lgtm/callbacks-dashboard.json

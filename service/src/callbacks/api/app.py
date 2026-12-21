@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from scalar_fastapi import (
     get_scalar_api_reference,  # pyright: ignore[reportUnknownVariableType]
 )
@@ -23,6 +24,7 @@ from callbacks.core.config import check_startup_settings, get_settings
 from callbacks.core.db import create_pool
 from callbacks.core.logging import configure_logging
 from callbacks.core.redis_client import create_redis
+from callbacks.core.telemetry import configure_telemetry
 
 _DESCRIPTION = """
 One piece of work, two ways to ask for it.
@@ -84,6 +86,13 @@ app.add_middleware(BodyLimitMiddleware, max_bytes=get_settings().max_body_bytes)
 register_problem_handlers(app)
 for module in (routes_sync, routes_async, routes_requests, health):
     app.include_router(module.router)
+
+# Telemetry is set up at import: the tracing middleware can't be added once
+# the app has started.
+if configure_telemetry("callbacks-api"):
+    FastAPIInstrumentor.instrument_app(
+        app, excluded_urls="healthz,readyz", exclude_spans=["receive", "send"]
+    )
 
 
 @app.get("/docs", include_in_schema=False)
