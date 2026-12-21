@@ -82,6 +82,10 @@ class ComputeWorker:
     async def run(self, stop: asyncio.Event) -> None:
         """Claims and runs jobs until ``stop`` is set, then finishes what started."""
         while not stop.is_set():
+            if len(self._in_flight) >= self._slots:
+                # Every slot is busy: wait for a job to finish, not for a timer.
+                await asyncio.wait(self._in_flight, return_when=asyncio.FIRST_COMPLETED)
+                continue
             try:
                 claimed = await self.step()
             except (psycopg.Error, PoolTimeout) as exc:

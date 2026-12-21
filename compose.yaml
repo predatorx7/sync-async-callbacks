@@ -61,6 +61,8 @@ services:
     profiles: [load]
     build: ./load/receiver
     ports: ["9000:9000"]
+    environment:
+      WEBHOOK_SECRETS: whsec_ZGVtby1zZWNyZXQtb25l,whsec_ZGVtby1zZWNyZXQtdHdv,whsec_bG9hZC1zZWNyZXQ=
     volumes:
       - ./load/results:/results
 

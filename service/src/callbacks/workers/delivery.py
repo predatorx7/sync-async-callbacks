@@ -175,7 +175,13 @@ class DeliveryWorker:
                 log.warning("claim_failed", error=type(exc).__name__)
                 await sleep_until_stop(stop, ERROR_SLEEP_S)
                 continue
-            if claimed == 0:
+            if claimed == 0 and self._in_flight:
+                # Nothing claimable while attempts are running (for example, a host
+                # at its cap): wake as soon as one finishes, not on a timer.
+                await asyncio.wait(
+                    self._in_flight, timeout=IDLE_SLEEP_S, return_when=asyncio.FIRST_COMPLETED
+                )
+            elif claimed == 0:
                 await sleep_until_stop(stop, IDLE_SLEEP_S)
         await self.drain()
 

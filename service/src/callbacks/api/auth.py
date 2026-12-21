@@ -29,10 +29,15 @@ where key_hash = %(key_hash)s and revoked_at is null
 """
 
 _UPSERT_KEY = """
-insert into api_keys (name, key_hash, webhook_secret)
-values (%(name)s, %(key_hash)s, %(webhook_secret)s)
+insert into api_keys (name, key_hash, webhook_secret, rate_per_sec, burst, max_outstanding)
+values (
+  %(name)s, %(key_hash)s, %(webhook_secret)s,
+  coalesce(%(rate_per_sec)s, 50), coalesce(%(burst)s, 100), coalesce(%(max_outstanding)s, 2000)
+)
 on conflict (name) do update
-set key_hash = excluded.key_hash, webhook_secret = excluded.webhook_secret
+set key_hash = excluded.key_hash, webhook_secret = excluded.webhook_secret,
+    rate_per_sec = excluded.rate_per_sec, burst = excluded.burst,
+    max_outstanding = excluded.max_outstanding
 """
 
 
@@ -98,13 +103,26 @@ async def authenticate(
 
 
 async def seed_api_keys(pool: AsyncConnectionPool) -> None:
-    """Creates or updates the callers listed in ``settings.seed_api_keys``."""
+    """Creates or updates the callers listed in ``settings.seed_api_keys``.
+
+    Each entry is ``name:api_key:webhook_secret``, optionally followed by
+    ``:rate_per_sec:burst:max_outstanding`` to override the default limits.
+    """
     for entry in filter(None, get_settings().seed_api_keys.split(";")):
-        name, api_key, webhook_secret = entry.strip().split(":", 2)
+        name, api_key, webhook_secret, *limits = entry.strip().split(":")
+        rate_per_sec, burst, max_outstanding = (
+            *(int(value) for value in limits),
+            None,
+            None,
+            None,
+        )[:3]
         params = {
             "name": name,
             "key_hash": hashlib.sha256(api_key.encode()).digest(),
             "webhook_secret": webhook_secret,
+            "rate_per_sec": rate_per_sec,
+            "burst": burst,
+            "max_outstanding": max_outstanding,
         }
         async with pool.connection() as conn:
             await conn.execute(_UPSERT_KEY, params)

@@ -14,7 +14,8 @@ class Settings(BaseSettings):
     db_pool_max: int = 20
     db_pool_wait_s: float = 0.5
 
-    # Callers, seeded at API startup: "name:api_key:webhook_secret;name2:..."
+    # Callers, seeded at API startup: "name:api_key:webhook_secret;name2:...".
+    # Optional limits per caller: ":rate_per_sec:burst:max_outstanding".
     seed_api_keys: str = ""
     # Keys the input hash, so a leaked database can't be used to guess inputs.
     input_hmac_key: str = "dev-only-change-me"
