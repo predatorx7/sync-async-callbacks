@@ -18,15 +18,21 @@ check:         ## Lint, format check, and type check.
 test:          ## Run the tests. Needs Postgres and Redis (make up).
 	cd service && uv run pytest -q
 
+# Load tests use the "load" caller, whose rate limit is high, so the tests
+# reach the capacity limits. Override RATE, DURATION, or ITERATIONS as needed.
+LOAD = -e API_KEY=load-key -e ITERATIONS=$(or $(ITERATIONS),100000)
+
 load:          ## Steady load on both endpoints, then print the report.
-	k6 run -e SCENARIO=steady load/k6/sync.js
-	k6 run -e SCENARIO=steady load/k6/async.js
+	curl -s -X POST localhost:9000/admin/reset > /dev/null
+	k6 run $(LOAD) -e SCENARIO=steady -e RATE=$(or $(RATE),300) -e DURATION=$(or $(DURATION),30s) load/k6/sync.js
+	k6 run $(LOAD) -e SCENARIO=steady -e RATE=$(or $(RATE),300) -e DURATION=$(or $(DURATION),30s) load/k6/async.js
 	python3 load/report.py
 
-load-spike:    ## A sudden spike on both endpoints, then print the report.
-	k6 run -e SCENARIO=spike load/k6/sync.js
-	k6 run -e SCENARIO=spike load/k6/async.js
-	python3 load/report.py
+load-spike:    ## A sudden spike far above capacity, then print the report.
+	curl -s -X POST localhost:9000/admin/reset > /dev/null
+	k6 run $(LOAD) -e SCENARIO=spike -e RATE=$(or $(RATE),800) load/k6/sync.js
+	k6 run $(LOAD) -e SCENARIO=spike -e RATE=$(or $(RATE),800) load/k6/async.js
+	python3 load/report.py --drain-timeout 180
 
 report:        ## Print the report for the last load run.
 	python3 load/report.py
