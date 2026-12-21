@@ -126,10 +126,10 @@ At that cost, the compute worker peaked at about 360 jobs per second.
 
 | Test | Sent | Accepted | Refused on purpose | Errors | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Sync, steady 300/s (20,000 iterations) | 6,000 | 6,000 | 0 | 0 | Latency p50 7 ms, p95 9 ms, p99 10 ms |
-| Sync, spike to 800/s | 27,358 | 14,590 | 12,768 | 0 | Latency of accepted requests p50 242 ms, p95 262 ms, p99 271 ms |
-| Async, steady 300/s | 9,001 | 9,001 | 0 | 0 | Time to callback p50 0.09 s, p95 0.19 s, p99 0.23 s |
-| Async, spike to 800/s | 27,357 | 26,481 | 876 | 0 | Time to callback p50 20 s, p95 37 s, p99 39 s; every callback arrived, none twice |
+| Sync, steady 300/s | 9,001 | 9,001 | 0 | 0 | Latency p50 30 ms, p95 36 ms, p99 42 ms |
+| Sync, spike to 800/s | 27,357 | 14,287 | 13,070 | 0 | Latency of accepted requests p50 243 ms, p95 268 ms, p99 284 ms |
+| Async, steady 300/s | 9,001 | 9,001 | 0 | 0 | Time to callback p50 0.09 s, p95 0.17 s, p99 0.23 s; every callback arrived, none twice |
+| Async, spike to 800/s | 27,358 | 26,472 | 886 | 0 | Time to callback p50 20 s, p95 37 s, p99 39 s; every callback arrived, none twice |
 
 What the spike rows show:
 
@@ -146,6 +146,58 @@ In a separate test, the receiver answered `503` to everything while 501
 requests were accepted. After it recovered, 487 callbacks arrived within 45
 seconds, and the rest followed as their backoff timers ran out.
 
+## Optional: jobs through Debezium and Kafka
+
+By default, the compute worker claims jobs straight from Postgres. A second
+transport is built in and off by default:
+
+```sh
+make up-cdc
+```
+
+In this mode, the API writes each job to an outbox table in the same statement
+as the request. [Debezium](https://debezium.io) reads the outbox from the
+Postgres write-ahead log and publishes it to Kafka, and the compute worker
+consumes the topic. Callbacks stay on the Postgres queue, because Kafka is a
+poor fit for retrying one message in five minutes.
+
+Measured with the same steady test (300 requests per second):
+
+| Transport | Time to callback p50 | p95 | p99 | Missing | Duplicates |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Postgres queue (default) | 0.09 s | 0.17 s | 0.23 s | 0 | 0 |
+| Outbox, Debezium, Kafka | 0.14 s | 0.24 s | 0.28 s | 0 | 0 |
+
+The extra hop costs about 50 ms on this machine and doesn't raise throughput,
+because the hashing is the bottleneck. It's here to show the path a larger
+system takes, and what keeps it safe:
+
+- **Debezium or Kafka stops.** Jobs that stay queued for more than 30 seconds
+  are claimed straight from Postgres. In a test with Debezium stopped, 20
+  requests completed through this fallback, and no callback was sent twice
+  after Debezium came back.
+- **A compute worker dies mid-job.** Offsets are committed only after a result
+  is saved, and a lease returns the job to the queue. In a test that killed
+  the worker during a load run, all 9,000 accepted requests were delivered
+  once.
+- **Debezium falls far behind.** Postgres keeps at most 1 GB of write-ahead
+  log for it, so a stalled reader can't fill the disk.
+
+## Optional: traces and metrics
+
+The service writes structured JSON logs. OpenTelemetry tracing and metrics are
+built in and off by default. To turn them on with a local Grafana:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318 \
+  docker compose --profile load --profile observability up -d --build
+```
+
+Open Grafana at <http://localhost:3000>. One trace follows an async request
+from the API, through the job, to every callback attempt. The **Callbacks**
+dashboard shows accepted and refused requests, job duration, delivery
+outcomes, and the age of the oldest queued job.
+
 ## Key design decisions
 
 Each of these is explained, with the alternatives, in
@@ -154,7 +206,7 @@ Each of these is explained, with the alternatives, in
 - **Postgres is the store and the queue.** A request and its job commit in one
   transaction, so a `202` never points at a job that doesn't exist. The cost
   is a ceiling on throughput; the design document says where that ceiling is
-  and describes the move to an outbox with change data capture and Kafka.
+  and why the outbox transport is opt-in.
 - **Delivery is at least once, never exactly once.** HTTP can't do better.
   Every callback carries a stable `webhook-id`, so a receiver can drop
   duplicates.
@@ -183,9 +235,11 @@ service/
   src/callbacks/
     api/              HTTP endpoints, auth, rate limit, admission, errors
     core/             the work function, settings, URL guard, signing, backoff
-    workers/          compute worker, delivery worker, queue gauges
+    workers/          compute worker (Postgres and Kafka), delivery worker, gauges
   tests/
 load/                 k6 scenarios, callback receiver, report script
+cdc/                  Debezium configuration for the optional transport
+observability/        Grafana dashboard for the optional telemetry
 docs/                 architecture, design, and how AI tools were used
 api/openapi.json      generated from the code; CI fails if it's stale
 ```
@@ -207,6 +261,9 @@ own workers against the same database.
 - The load numbers come from one laptop that also ran the load generator.
   They show behavior under overload, not the capacity of a production setup.
 - Retention isn't built: finished requests stay in the database.
-- Tracing and metrics aren't built. The service writes structured JSON logs.
+- A request with an unknown API key costs one database lookup before any rate
+  limit applies. A production setup puts a per-address limit in front.
+- A revoked API key keeps working for up to 60 seconds, until its cache entry
+  expires.
 - For everything else that's designed but not built, see the roadmap in
   [the design document](docs/DESIGN.md).

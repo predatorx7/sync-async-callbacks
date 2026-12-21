@@ -2,7 +2,7 @@
 
 This document describes what the system is and how its parts fit together. For the reasoning behind each decision, see [DESIGN.md](DESIGN.md).
 
-Parts of the production design are not built. Each such diagram or section is labeled **Designed, not built**. Everything else describes the code in this repository.
+Everything here describes the code in this repository, with one exception: the section labeled **Designed, not built**. Two features are built but off by default. They are labeled **opt-in**: the [outbox and CDC job transport](#opt-in-job-transport-outbox-and-cdc) and [tracing and metrics](#opt-in-tracing-and-metrics).
 
 ## Contents
 
@@ -11,6 +11,8 @@ Parts of the production design are not built. Each such diagram or section is la
 - [Containers](#containers)
 - [Local deployment](#local-deployment)
 - [Request flows](#request-flows)
+- [Opt-in job transport: outbox and CDC](#opt-in-job-transport-outbox-and-cdc)
+- [Opt-in tracing and metrics](#opt-in-tracing-and-metrics)
 - [State machines](#state-machines)
 - [Data model](#data-model)
 - [Production deployment (designed)](#production-deployment-designed)
@@ -33,7 +35,7 @@ Constraints:
 
 - The work function is deterministic, so running a job twice is safe.
 - Shared state lives in Postgres or Redis. No process keeps a cache of shared state.
-- Postgres is both the store and the job queue.
+- Postgres is both the store and the job queue. An opt-in transport sends job announcements through Kafka, but Postgres still holds every job.
 - Callers authenticate with an API key. There is no sign-up flow.
 
 ## System context
@@ -86,9 +88,12 @@ flowchart TB
   api["API<br/>[Container: FastAPI, uvicorn]<br/>Authenticates, rate-limits,<br/>admits, serves /sync"]
   cw["Compute worker<br/>[Container: Python]<br/>Claims jobs, runs the work,<br/>publishes gauges"]
   dw["Delivery worker<br/>[Container: Python, aiohttp]<br/>Sends signed callbacks,<br/>retries, records attempts"]
-  pg[("Postgres 18<br/>[Database]<br/>Requests, queue, deliveries,<br/>attempts, API keys")]
+  pg[("Postgres 18<br/>[Database]<br/>Requests, queue, deliveries,<br/>attempts, API keys, outbox")]
   rd[("Valkey (Redis API)<br/>[Database]<br/>Rate buckets, key cache,<br/>load gauges")]
   recv["Callback receiver<br/>[External system]"]
+  dbz["Debezium Server<br/>[Container, opt-in: cdc]<br/>Reads the outbox"]
+  kf[("Kafka<br/>[Database, opt-in: cdc]<br/>Topic: jobs")]
+  otel["Grafana otel-lgtm<br/>[Container, opt-in: observability]<br/>Traces, metrics, dashboard"]
 
   caller -->|"HTTPS"| api
   api -->|"SQL"| pg
@@ -97,16 +102,24 @@ flowchart TB
   cw -->|"SET gauges"| rd
   dw -->|"claim_deliveries,<br/>record_attempt"| pg
   dw -->|"HTTPS POST"| recv
+  pg -.->|"logical replication"| dbz
+  dbz -.->|"publish"| kf
+  kf -.->|"consume"| cw
+  api -.->|"OTLP/HTTP"| otel
+  cw -.->|"OTLP/HTTP"| otel
+  dw -.->|"OTLP/HTTP"| otel
 
   classDef person fill:#08427b,stroke:#052e56,color:#fff
   classDef cont fill:#1168bd,stroke:#0b4884,color:#fff
   classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
   classDef ext fill:#999,stroke:#6b6b6b,color:#fff
   class caller person
-  class api,cw,dw cont
-  class pg,rd db
+  class api,cw,dw,dbz,otel cont
+  class pg,rd,kf db
   class recv ext
 ```
+
+Dashed lines are the opt-in parts. Without them, the system is the API, two workers, Postgres, and Redis.
 
 The API, compute worker, and delivery worker are three processes from one image. They never call each other: they share state only through Postgres and Redis. Because the delivery worker is separate, a slow receiver can't starve the compute worker of CPU.
 
@@ -117,30 +130,50 @@ Postgres holds the truth. Redis holds only data that is cheap to lose: a 60-seco
 ```mermaid
 flowchart LR
   host(["Your machine"])
-  subgraph compose["docker compose"]
+  subgraph compose["docker compose (published ports bind to 127.0.0.1)"]
     api["api<br/>:8000"]
     cw["compute-worker"]
     dw["delivery-worker"]
-    pg[("postgres:18<br/>:5432<br/>volume: pgdata")]
+    pg[("postgres:18<br/>:5432<br/>wal_level=logical<br/>volume: pgdata")]
     rd[("redis (valkey 8)<br/>:6379")]
     subgraph load["profile: load"]
       rc["receiver<br/>:9000<br/>volume: load/results"]
+    end
+    subgraph cdcp["profile: cdc"]
+      dbz["debezium<br/>volume: debezium-data"]
+      kf["kafka (KRaft, one node)<br/>no published port<br/>volume: kafka-data"]
+    end
+    subgraph obsp["profile: observability"]
+      lg["lgtm (Grafana)<br/>:3000"]
     end
   end
 
   host --> api
   host -.-> rc
+  host -.-> lg
   api --> pg
   api --> rd
   cw --> pg
   cw --> rd
   dw --> pg
   dw -.->|"CALLBACK_ALLOW_PRIVATE<br/>receiver:9000"| rc
+  pg -.-> dbz
+  dbz -.-> kf
+  kf -.-> cw
+  api -.->|"OTLP"| lg
+  cw -.-> lg
+  dw -.-> lg
 ```
 
-`docker compose up --build` starts the five core services. `docker compose --profile load up --build` also starts the callback receiver that the load tests use. The Postgres container applies `ddl.sql` and then `functions.sql` the first time it creates the volume.
+`docker compose up --build` starts the five core services. `docker compose --profile load up --build` also starts the callback receiver that the load tests use. The Postgres container applies `ddl.sql` and then `functions.sql` the first time it creates the volume. Postgres always runs with `wal_level=logical` and `max_slot_wal_keep_size=1GB`, whichever transport you use.
 
-Notice that the receiver is a private address. The SSRF guard blocks private addresses, so `.env.example` lists `receiver:9000` in `CALLBACK_ALLOW_PRIVATE`. That setting works only when `ENV=dev`. Leave it empty in production.
+To turn on the opt-in parts:
+
+- `make up-cdc` starts Kafka and Debezium and sets `JOB_TRANSPORT=cdc`. `make up` uses the default Postgres transport.
+- To send traces and metrics to Grafana at <http://localhost:3000>, set `OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318` in your shell and start Compose with `--profile observability`.
+- `make down` removes all profiles and deletes the data.
+
+Notice that the receiver is a private address. The SSRF guard blocks private addresses, so `.env.example` lists `receiver:9000` in `CALLBACK_ALLOW_PRIVATE`. That setting works only when `ENV=dev`. Leave it empty in production. Outside dev, every process refuses to start while `INPUT_HMAC_KEY` still has its default value.
 
 ## Request flows
 
@@ -181,9 +214,11 @@ sequenceDiagram
   A-->>C: 200 {id, digest_hex, ...}
 ```
 
-The checks run from cheapest to most expensive: body size, authentication, rate limit, validation, then work. A request that fails an early check never reaches Postgres or the thread pool. `/sync` has no queue by design, so when all work slots are busy it answers `503` after a short wait.
+The checks run from cheapest to most expensive: body size, authentication, rate limit, validation, then work. A request that fails a check never reaches the thread pool. Authentication is the one early check that can reach Postgres: an unknown key is never cached, so each request with one reads the database (see [Known gaps](DESIGN.md#known-gaps)). `/sync` has no queue by design, so when all work slots are busy it answers `503` after a short wait.
 
 ### POST /async through job completion
+
+This diagram shows the default Postgres transport. For the CDC transport, see [the next section](#opt-in-job-transport-outbox-and-cdc).
 
 ```mermaid
 sequenceDiagram
@@ -200,11 +235,18 @@ sequenceDiagram
   C->>A: POST /async (key, body, callback_url)
   A->>A: Body size, auth, rate limit, validation
   A->>A: Check callback URL syntax (no DNS)
+  opt Idempotency-Key already used
+    A->>P: Look up the first request
+    A-->>C: 202 {id} (422 if the input differs)
+  end
   A->>R: GET gauge:oldest_queued_age_s, gauge:outstanding:id
+  opt queue age gauge missing
+    A->>P: Oldest queued age (one indexed query)
+  end
   opt queue delay or caller share exceeded
     A-->>C: 429 + Retry-After
   end
-  A->>P: INSERT request (queued), Idempotency-Key unique
+  A->>P: INSERT request (queued, traceparent), Idempotency-Key unique
   A-->>C: 202 {id} + Location
   W->>P: claim_jobs(owner, n, lease)
   P-->>W: rows (status running)
@@ -213,9 +255,11 @@ sequenceDiagram
   Note over P: One transaction: mark succeeded,<br/>clear text, insert delivery (pending)
 ```
 
-The API answers `202` after one insert. Admission reads only Redis gauges, so refusing work never queries Postgres. Missing gauges or a Redis error admit the request. The worker claims jobs with `FOR UPDATE SKIP LOCKED` and a lease, so several workers claim in parallel without blocking each other, and a job left behind by a dead worker is claimed again after its lease expires.
+The API answers `202` after one insert. A repeated `Idempotency-Key` is recognised before admission, so a busy queue never turns a retry of an accepted request into a `429`.
 
-`complete_job` saves the result and creates the delivery in one transaction. There is no moment when a job is finished but its callback is not scheduled.
+Admission reads Redis gauges. When the queue age gauge is missing, because the compute worker is down or Redis can't answer, the API runs one indexed Postgres query instead. If that fails too, or if the caller's outstanding count is missing, the API admits the request on that check. The worker claims jobs with `FOR UPDATE SKIP LOCKED` and a lease, so several workers claim in parallel without blocking each other, and a job left behind by a dead worker is claimed again after its lease expires. The worker claims only as many jobs as it has free slots, and wakes when a slot frees instead of sleeping on a timer.
+
+`complete_job` saves the result and creates the delivery in one transaction. There is no moment when a job is finished but its callback is not scheduled. The worker retries a failed result write up to three times before it leaves the job to its lease.
 
 ### Callback delivery with retries
 
@@ -231,11 +275,14 @@ sequenceDiagram
   loop each attempt
     D->>P: claim_deliveries(owner, n, lease, host_cap)
     P-->>D: due deliveries
-    D->>D: Parse URL, resolve DNS, check every IP
+    D->>P: Load request, current secret, revocation, traceparent
+    D->>D: Refuse if key revoked or URL syntax invalid
+    D->>D: Resolve DNS, check every IP
     D->>D: Sign body (fresh timestamp)
-    D->>X: POST callback (no redirects)
+    D->>X: POST callback (no redirects, traceparent header)
     X-->>D: response or error
     D->>P: record_attempt(outcome, next_attempt_at)
+    Note over D,P: The write is tried up to three times
   end
   alt 2xx
     Note over P: delivered
@@ -251,7 +298,88 @@ sequenceDiagram
 
 The URL check runs on every attempt because DNS answers change. The worker connects to the IP it checked and keeps the host name for TLS and the `Host` header, so a changed DNS answer can't redirect the connection after the check. `webhook-id` is the same on every attempt; `webhook-timestamp` and the signature are new each time. How an attempt becomes `delivered`, `retry`, or `dead` is shown in [the outcome flowchart](#how-an-attempt-outcome-is-decided).
 
-A worker that lost its lease can't change state: `record_attempt` updates a row only if the worker still owns it.
+`claim_deliveries` leaves out every host that already has its cap of attempts in flight before it picks rows, so one slow host with a long backlog can't hide the callbacks of other hosts. A worker that claims nothing while attempts are running wakes when the first one finishes.
+
+A worker that lost its lease can't change state: `record_attempt` updates a row only if the worker still owns it. If an attempt can't be loaded or recorded because of a database error, the delivery stays `in_flight` and another worker claims it when the lease expires. That claim counts as an attempt, so the trace can skip a number.
+
+## Opt-in job transport: outbox and CDC
+
+The default transport has the compute worker poll Postgres. Set `JOB_TRANSPORT=cdc` (or run `make up-cdc`) to send job announcements through Debezium and Apache Kafka instead. Postgres still holds the job: a Kafka message names a job, and the worker claims it in Postgres. Callbacks stay on the Postgres queue in both transports.
+
+```mermaid
+flowchart LR
+  api["API"]
+  subgraph pg["Postgres (wal_level=logical)"]
+    req[("requests +<br/>outbox<br/>one statement")]
+    del[("deliveries")]
+  end
+  dbz["Debezium Server<br/>slot outbox_slot<br/>publication outbox_pub"]
+  k[("Kafka topic: jobs<br/>12 partitions")]
+  cw["Compute workers<br/>consumer group: compute"]
+  dw["Delivery workers"]
+
+  api -->|"insert request<br/>and outbox row"| req
+  req -.->|"logical replication<br/>(pgoutput)"| dbz
+  dbz -->|"one message<br/>per outbox row"| k
+  k -->|"poll"| cw
+  cw -->|"claim_job_by_id"| req
+  cw -.->|"fallback: claim_jobs for jobs queued<br/>longer than cdc_fallback_after_s"| req
+  cw -->|"complete_job"| del
+  del --> dw
+```
+
+How it works:
+
+1. The API inserts the request and an `outbox` row in one statement. A job is announced if and only if it's stored.
+2. Debezium Server reads inserts into `outbox` through logical replication. It uses the `pgoutput` plugin, a named slot (`outbox_slot`), and the publication `outbox_pub`, which the schema creates and which covers only the `outbox` table. It ignores updates, deletes, and truncates, and publishes each row to the Kafka topic `jobs` (12 partitions).
+3. The compute worker consumes the topic in the group `compute`. For each message it calls `claim_job_by_id`. That function returns nothing when the job is finished or another worker holds a live lease, so a message that arrives twice or late is skipped.
+4. When every slot stays busy for more than one second, the worker pauses its partitions. It commits offsets once a second, and only up to the highest offset below which every job has finished, per partition, because jobs finish out of order.
+5. Every 5 seconds, a fallback claims jobs from Postgres directly: jobs that stayed `queued` longer than `cdc_fallback_after_s` (30 by default), and jobs whose lease expired. A stalled Debezium or Kafka delays jobs. It doesn't lose them.
+
+Two settings keep the pipeline from hurting Postgres. `max_slot_wal_keep_size=1GB` makes Postgres drop a slot that falls too far behind, so a stalled reader can't fill the disk. A Debezium heartbeat runs every 5 seconds with an action query (`pg_logical_emit_message`), so the slot advances even when the outbox is quiet and other tables keep writing to the log. The compute worker deletes outbox rows older than 24 hours. Debezium ignores those deletes.
+
+Debezium keeps its offsets in a file on the `debezium-data` volume. With `snapshot.mode=when_needed`, it takes a snapshot of the outbox when it has no stored offsets or when its slot position is gone. A snapshot can publish a row twice. That is harmless, because the worker claims by id. The local Kafka is one node with no replication.
+
+## Opt-in tracing and metrics
+
+Telemetry is off unless `OTEL_EXPORTER_OTLP_ENDPOINT` has a value. When it's off, no process starts a thread or opens a connection for it. When it's on, each process exports spans and metrics over OTLP/HTTP from background threads. The span queue is bounded and drops spans when it's full, so a slow collector never blocks a request.
+
+One async request produces one trace across three processes:
+
+```mermaid
+flowchart LR
+  api["API<br/>server span: POST /async"]
+  row[("requests.traceparent")]
+  job["Compute worker<br/>job.run"]
+  att["Delivery worker<br/>callback.attempt<br/>one per attempt"]
+  rx["Receiver"]
+
+  api -->|"saves traceparent"| row
+  row -->|"claim reads it"| job
+  row -->|"attempt reads it"| att
+  att -->|"traceparent header"| rx
+```
+
+The API saves the W3C `traceparent` of its request span in `requests.traceparent` when it inserts the request. The compute worker reads it when it claims the job and starts `job.run` under it. The delivery worker reads it when it loads the request and starts `callback.attempt` under it, once per attempt. The trace crosses processes through the row, so it doesn't depend on the transport: a Kafka message carries no trace context. The delivery worker also sends a `traceparent` header on every callback, so a receiver can join the trace.
+
+What the spans and logs carry:
+
+- The API traces every request except `/healthz` and `/readyz`. Both workers record only spans that continue a request's trace, so their polling queries stay out of traces. A request stored while telemetry was off has no `traceparent` and gets no worker spans.
+- `job.run` has the attribute `request.id`. `callback.attempt` has `request.id`, `attempt.number`, `callback.outcome`, and `error.kind`.
+- Postgres calls appear as child spans. They carry the SQL text with placeholders, never the parameter values.
+- JSON log lines carry `trace_id` while a span is active.
+
+The service exports five metrics, all with low-cardinality attributes:
+
+| Metric | Attributes | Emitted by |
+| --- | --- | --- |
+| `callbacks.requests.refused` | `reason`: `rate_limited`, `queue_delay`, `caller_quota`, `sync_busy` | API |
+| `callbacks.job.duration` | `mode`: `sync`, `async` | API (sync), compute worker (async) |
+| `callbacks.delivery.attempts` | `outcome`, `error_kind` | Delivery worker |
+| `callbacks.queue.oldest_age` | none | Compute worker |
+| `callbacks.queue.depth` | none | Compute worker |
+
+With the `observability` profile, Grafana loads a provisioned dashboard named Callbacks from [`observability/callbacks-dashboard.json`](../observability/callbacks-dashboard.json). Its four panels show accepted and refused requests, job duration, delivery attempts by outcome, and the age of the oldest queued request. For the reasoning, see [Tracing and metrics](DESIGN.md#tracing-and-metrics-opt-in).
 
 ## State machines
 
@@ -261,7 +389,7 @@ A worker that lost its lease can't change state: `record_attempt` updates a row 
 stateDiagram-v2
   [*] --> queued: POST /async
   [*] --> succeeded: POST /sync
-  queued --> running: claim_jobs
+  queued --> running: claim_jobs or claim_job_by_id
   running --> running: lease expired, claimed again
   running --> succeeded: complete_job
   running --> failed: fail_job (too many attempts)
@@ -286,24 +414,27 @@ stateDiagram-v2
   delivered --> [*]
 ```
 
-`dead` is not final. The `redeliver` function resets a dead delivery to `pending` with a zero attempt count, and the caller triggers it with `POST /requests/{id}/redeliver`. Only `delivered` is final.
+`dead` is not final. The `redeliver` function resets a dead delivery to `pending`, and the caller triggers it with `POST /requests/{id}/redeliver`. Attempt numbers keep counting, so the trace never repeats one. The retry limits start over: `attempts_before_redelivery` marks where the new attempt budget begins, and the 24-hour window restarts at the next claim. Only `delivered` is final.
 
 ### How an attempt outcome is decided
 
 ```mermaid
 flowchart TD
-  s(["Attempt starts"]) --> g{"Caller key revoked,<br/>or URL blocked?"}
+  s(["Attempt starts"]) --> g{"Caller key revoked,<br/>or URL syntax invalid?"}
   g -->|yes| dead["dead<br/>key_revoked, blocked_url"]
-  g -->|no| r["Send callback"]
-  r --> c{"Response"}
+  g -->|no| r["Resolve the host and<br/>send the callback"]
+  r --> c{"Result"}
   c -->|"2xx"| ok["delivered"]
-  c -->|"408, 429, 5xx,<br/>timeout, network error"| t{"Next attempt before<br/>deadline and under<br/>max attempts?"}
-  c -->|"3xx or other 4xx"| dead2["dead<br/>http_3xx, http_4xx"]
+  c -->|"host resolves to a<br/>private address"| dead4["dead<br/>blocked_url"]
+  c -->|"1xx, 3xx, or other 4xx"| dead2["dead<br/>http_1xx, http_3xx, http_4xx"]
+  c -->|"408, 429, 5xx, timeout,<br/>network error, or<br/>unexpected error"| t{"Next attempt before<br/>deadline and under<br/>max attempts?"}
   t -->|yes| retry["retry_scheduled<br/>jittered delay"]
   t -->|no| dead3["dead<br/>deadline_exceeded, or<br/>last error kind"]
 ```
 
-The retry delay is `random.uniform(0, min(retry_cap_s, retry_base_s * 2**attempt))`. A `Retry-After` header from the receiver raises the delay but is clamped to `retry_cap_s`. The deadline is `retry_deadline_s` after the first attempt, and `retry_max_attempts` is a second limit. See [Delivery and retries](DESIGN.md#at-least-once-delivery-and-the-retry-schedule) for the numbers and the reasoning.
+If a response status arrives, the status decides the outcome, even when the body then stalls or breaks. An unexpected error during an attempt is recorded as a retry with `error_kind` `internal_error`, so the attempt limit and the deadline still end the delivery.
+
+The retry delay is `random.uniform(0, min(retry_cap_s, retry_base_s * 2**attempt))`, where `attempt` counts the attempts in the current retry window. A `Retry-After` header from the receiver raises the delay but is clamped to `retry_cap_s`. The deadline is `retry_deadline_s` after the first attempt of the window, and `retry_max_attempts` is a second limit. See [Delivery and retries](DESIGN.md#at-least-once-delivery-and-the-retry-schedule) for the numbers and the reasoning.
 
 ## Data model
 
@@ -313,6 +444,7 @@ erDiagram
   api_keys ||--o{ deliveries : "api_key_id"
   requests ||--o| deliveries : "request_id"
   requests ||--o{ delivery_attempts : "request_id"
+  requests ||--o{ outbox : "request_id"
 
   api_keys {
     uuid id PK
@@ -334,6 +466,7 @@ erDiagram
     text callback_url
     text callback_host
     text idempotency_key "unique per api_key_id"
+    text traceparent "trace context of the API request"
     text digest_hex
     jsonb error
     int attempts
@@ -345,6 +478,7 @@ erDiagram
     text callback_host
     delivery_status status
     int attempt_count
+    int attempts_before_redelivery
     timestamptz next_attempt_at
     timestamptz first_attempt_at
     timestamptz lease_expires_at
@@ -359,23 +493,27 @@ erDiagram
     text outcome "delivered, retry, dead"
     text error_kind
   }
+  outbox {
+    bigint id PK
+    uuid request_id FK
+    timestamptz created_at
+  }
 ```
 
-[`service/db/ddl.sql`](../service/db/ddl.sql) is the single source of truth for the schema. The diagram shows key columns only.
+[`service/db/ddl.sql`](../service/db/ddl.sql) is the single source of truth for the schema. The diagram shows key columns only. `outbox` is written only with the `cdc` transport.
 
 Notice these choices:
 
 - **The request row is also the job.** An async request carries `status`, `lease_owner`, and `lease_expires_at`, so one table serves as the store and the queue. Partial indexes keep the queue lookups small: `requests_queued` covers only `queued` rows and `requests_running` covers only `running` rows.
 - **Ids are UUIDv7.** They sort by creation time, so `ORDER BY id` is "oldest first", and the `GET /requests` cursor is the last id seen.
-- **`text` is temporary.** The work input is cleared when the job finishes. `input_hmac` is a keyed hash of the whole input and remains, so an `Idempotency-Key` can still be compared.
+- **`text` is temporary.** The work input is cleared when the job finishes. `input_hmac` is a keyed hash (HMAC-SHA256) of a JSON array of the text, salt, iterations, and callback URL. It remains, so an `Idempotency-Key` can still be compared.
 - **A delivery is a separate row.** A request can be done while its callback is still retrying. `delivery_attempts` holds one row per attempt and is the trace of the request.
+- **The outbox is a log, not a queue.** Nothing reads it with a query: Debezium reads it from the write-ahead log. The compute worker deletes rows older than 24 hours.
 - **API keys are stored hashed.** The table keeps `sha256(key)`. The `webhook_secret` is stored in clear text because the service needs it to sign.
 
 ## Production deployment (designed)
 
-**Designed, not built.** This section describes where the system runs in production and how job transport changes at scale. For when each part becomes worth building, see [Not built, and when it becomes worth building](DESIGN.md#not-built-and-when-it-becomes-worth-building).
-
-### AWS deployment
+**Designed, not built.** This section describes where the system runs in production. For when each part becomes worth building, see [Not built, and when it becomes worth building](DESIGN.md#not-built-and-when-it-becomes-worth-building).
 
 ```mermaid
 flowchart LR
@@ -408,36 +546,10 @@ flowchart LR
   sm --> rx
 ```
 
-Designed, not built. Notice three choices:
+The job path is the [built CDC transport](#opt-in-job-transport-outbox-and-cdc) on managed services. Notice three choices:
 
 - **Separate sync and async API services** from one image. A storm of `/sync` requests can't fail the health checks of the async service.
 - **The delivery workers have no direct route to the internet.** They reach receivers only through Smokescreen, which is a second wall behind the in-app address check.
 - **Autoscaling uses oldest job age**, not CPU, because job age is the signal that callers feel.
 
-Other production details: RDS Proxy for application pools (Debezium connects to RDS directly, because the proxy can't carry replication), uvicorn keep-alive longer than the ALB idle timeout, secrets in Secrets Manager, migrations as a pre-deploy task, and daily partitions for retention.
-
-### Outbox and CDC job flow
-
-```mermaid
-flowchart LR
-  api["API"]
-  subgraph pg["Postgres"]
-    req[("requests +<br/>outbox<br/>one transaction")]
-    del[("deliveries")]
-  end
-  dbz["Debezium Server<br/>reads the WAL"]
-  k[("Kafka topic: jobs<br/>keyed by caller")]
-  cw["Compute workers<br/>consumer group"]
-  dw["Delivery workers"]
-
-  api --> req
-  req -.->|logical replication| dbz
-  dbz --> k
-  k --> cw
-  cw -->|"complete_job"| del
-  del --> dw
-```
-
-Designed, not built. The API writes the request and an outbox row in one transaction. Debezium reads the outbox from the write-ahead log and publishes it to Kafka, and compute workers consume from there. In the built system, workers claim jobs straight from the `requests` table instead.
-
-The delivery queue stays in Postgres in both designs, because per-delivery retry delays suit a table with a `next_attempt_at` column and suit a log badly. A fallback republishes `queued` requests only while the replication slot is unhealthy. For the safety limits and the trade-offs, see [Postgres as store and queue](DESIGN.md#postgres-as-store-and-queue-and-when-to-move-to-a-broker).
+Other production details: RDS Proxy for application pools (Debezium connects to RDS directly, because the proxy can't carry replication), Debezium offsets stored in Kafka instead of a local file, failover replication slots on Postgres 17 and later, uvicorn keep-alive longer than the ALB idle timeout, secrets in Secrets Manager, migrations as a pre-deploy task, and daily partitions for retention.
