@@ -1,0 +1,35 @@
+.PHONY: up down logs demo check test load load-spike report openapi
+
+up:            ## Build and start the API, both workers, Postgres, and Redis.
+	docker compose --profile load up --build -d
+
+down:          ## Stop everything and delete the data.
+	docker compose --profile load down -v
+
+logs:          ## Follow the logs of the API and the workers.
+	docker compose logs -f api compute-worker delivery-worker
+
+demo:          ## Send one sync and one async request and show the results.
+	./scripts/demo.sh
+
+check:         ## Lint, format check, and type check.
+	cd service && uv run ruff check . && uv run ruff format --check . && uv run pyright
+
+test:          ## Run the tests. Needs Postgres and Redis (make up).
+	cd service && uv run pytest -q
+
+load:          ## Steady load on both endpoints, then print the report.
+	k6 run -e SCENARIO=steady load/k6/sync.js
+	k6 run -e SCENARIO=steady load/k6/async.js
+	python3 load/report.py
+
+load-spike:    ## A sudden spike on both endpoints, then print the report.
+	k6 run -e SCENARIO=spike load/k6/sync.js
+	k6 run -e SCENARIO=spike load/k6/async.js
+	python3 load/report.py
+
+report:        ## Print the report for the last load run.
+	python3 load/report.py
+
+openapi:       ## Regenerate api/openapi.json from the code.
+	cd service && uv run python scripts/export_openapi.py

@@ -1,0 +1,106 @@
+"""The HTTP API process. Run it with ``uvicorn callbacks.api.app:app``."""
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from redis.asyncio import Redis
+from scalar_fastapi import (
+    get_scalar_api_reference,  # pyright: ignore[reportUnknownVariableType]
+)
+
+from callbacks.api import health, routes_async, routes_requests, routes_sync
+from callbacks.api.auth import seed_api_keys
+from callbacks.api.body_limit import BodyLimitMiddleware
+from callbacks.api.openapi import build_openapi
+from callbacks.api.problems import register_problem_handlers
+from callbacks.api.ratelimit import TOKEN_BUCKET_LUA
+from callbacks.api.resources import Resources
+from callbacks.core import work
+from callbacks.core.config import get_settings
+from callbacks.core.db import create_pool
+from callbacks.core.logging import configure_logging
+
+# Redis is on the path of every request, but only as an optimization or a
+# guard. A short timeout keeps a slow Redis from slowing every request down.
+_REDIS_TIMEOUT_S = 0.25
+
+_DESCRIPTION = """
+One piece of work, two ways to ask for it.
+
+- `POST /sync` runs the work and returns the result in the response.
+- `POST /async` queues the work and sends the result to your callback URL,
+  signed, with retries.
+
+Every endpoint except the health checks needs an API key, sent as a bearer
+token. Errors use the Problem Details format (RFC 9457) with the media type
+`application/problem+json`.
+"""
+
+_TAGS = [
+    {"name": "Work", "description": "Submit work, inline or as a queued job."},
+    {"name": "Requests", "description": "Read your requests and manage callback delivery."},
+    {"name": "Health", "description": "Probes for load balancers and orchestrators."},
+]
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    configure_logging()
+    settings = get_settings()
+    pool = create_pool()
+    redis = Redis.from_url(  # pyright: ignore[reportUnknownMemberType]
+        settings.redis_url,
+        decode_responses=True,
+        socket_timeout=_REDIS_TIMEOUT_S,
+        socket_connect_timeout=_REDIS_TIMEOUT_S,
+    )
+    executor = work.create_executor()
+    await pool.open(wait=True)
+    try:
+        await seed_api_keys(pool)
+        app.state.resources = Resources(
+            pool=pool,
+            redis=redis,
+            rate_limit_script=redis.register_script(TOKEN_BUCKET_LUA),
+            executor=executor,
+            sync_slots=asyncio.Semaphore(work.worker_count()),
+        )
+        yield
+    finally:
+        executor.shutdown()
+        await redis.aclose()
+        await pool.close()
+
+
+app = FastAPI(
+    title="Callbacks API",
+    version="0.1.0",
+    summary="Run a piece of work inline, or queue it and get a signed callback.",
+    description=_DESCRIPTION,
+    openapi_tags=_TAGS,
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+)
+app.add_middleware(BodyLimitMiddleware, max_bytes=get_settings().max_body_bytes)
+register_problem_handlers(app)
+for module in (routes_sync, routes_async, routes_requests, health):
+    app.include_router(module.router)
+
+
+@app.get("/docs", include_in_schema=False)
+async def docs() -> HTMLResponse:
+    return get_scalar_api_reference(openapi_url="/openapi.json", title=app.title, telemetry=False)
+
+
+def _openapi() -> dict[str, Any]:
+    if app.openapi_schema is None:
+        app.openapi_schema = build_openapi(app)
+    return app.openapi_schema
+
+
+app.openapi = _openapi

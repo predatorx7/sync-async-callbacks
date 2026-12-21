@@ -1,0 +1,340 @@
+"""The delivery worker: sends each finished job's result to its callback URL.
+
+Run it with ``python -m callbacks.workers.delivery``. Delivery is at least
+once: a receiver can get the same callback again, always with the same
+``webhook-id``, and uses that id to ignore duplicates.
+"""
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import aiohttp
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+from callbacks.core.backoff import decide_retry, parse_retry_after
+from callbacks.core.config import Settings, get_settings
+from callbacks.core.db import create_pool
+from callbacks.core.logging import configure_logging, get_logger
+from callbacks.core.signing import sign
+from callbacks.core.url_guard import (
+    BlockedAddressError,
+    CallbackUrlError,
+    GuardedResolver,
+    parse_callback_url,
+)
+from callbacks.workers.runtime import sleep_until_stop, stop_on_signals, worker_owner
+
+IDLE_SLEEP_S = 0.1
+ERROR_SLEEP_S = 1.0
+USER_AGENT = "callbacks/0.1"
+
+log = get_logger("delivery")
+
+
+@dataclass(frozen=True, slots=True)
+class SendResult:
+    """What one attempt found out. ``error_kind`` is None when the receiver accepted."""
+
+    http_status: int | None
+    error_kind: str | None
+    retryable: bool
+    retry_after_s: float | None = None
+
+
+def classify_status(status: int) -> tuple[str | None, bool]:
+    """Maps a response status to ``(error_kind, retryable)``.
+
+    Only statuses that can change on their own are retried: the receiver is
+    busy (408, 429) or broken (5xx). A redirect or another 4xx means the
+    callback URL itself is wrong, and a retry would get the same answer.
+    """
+    if 200 <= status < 300:
+        return None, False
+    if status in (408, 429):
+        return f"http_{status}", True
+    if status >= 500:
+        return "http_5xx", True
+    if 300 <= status < 400:
+        return "http_3xx", False
+    return "http_4xx", False
+
+
+def classify_error(exc: Exception) -> tuple[str, bool]:
+    """Maps a failed attempt to ``(error_kind, retryable)``.
+
+    The kinds are coarse on purpose. The exception text can hold a resolved
+    address, so it's never stored or logged.
+    """
+    if isinstance(exc, BlockedAddressError):
+        return "blocked_url", False
+    if isinstance(exc, TimeoutError):
+        return "timeout", True
+    if isinstance(exc, aiohttp.ClientConnectorDNSError):
+        return "dns_error", True
+    if isinstance(exc, aiohttp.ClientSSLError):
+        return "tls_error", True
+    return "connect_error", True
+
+
+def callback_body(request: dict[str, Any]) -> bytes:
+    """Returns the callback body: compact JSON, the exact bytes that are signed."""
+    succeeded = request["status"] == "succeeded"
+    result = {"digest_hex": request["digest_hex"], "iterations": request["iterations"]}
+    payload = {
+        "id": str(request["id"]),
+        "status": request["status"],
+        "result": result if succeeded else None,
+        "error": None if succeeded else request["error"],
+        "created_at": _timestamp(request["created_at"]),
+        "finished_at": _timestamp(request["finished_at"]),
+    }
+    return json.dumps(payload, separators=(",", ":")).encode()
+
+
+def create_session(settings: Settings) -> aiohttp.ClientSession:
+    """Returns the HTTP session that every callback goes through.
+
+    Every attempt opens a new connection (no DNS cache, no keep-alive), so
+    every attempt resolves the host again and passes through the address
+    check. Proxy settings from the environment are ignored: a proxy would do
+    the name lookup itself and skip the check.
+    """
+    connector = aiohttp.TCPConnector(
+        resolver=GuardedResolver(settings),
+        use_dns_cache=False,
+        force_close=True,
+        limit=settings.delivery_concurrency,
+    )
+    timeout = aiohttp.ClientTimeout(
+        total=settings.callback_total_timeout_s, connect=settings.callback_connect_timeout_s
+    )
+    return aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=False)
+
+
+class DeliveryWorker:
+    """Claims due callbacks and sends them, a bounded number at a time."""
+
+    def __init__(
+        self,
+        pool: AsyncConnectionPool,
+        session: aiohttp.ClientSession,
+        settings: Settings,
+        owner: str,
+    ) -> None:
+        self._pool = pool
+        self._session = session
+        self._settings = settings
+        self._owner = owner
+        self._in_flight: set[asyncio.Task[None]] = set()
+
+    async def step(self) -> int:
+        """Claims one batch and starts it. Returns the number of callbacks claimed.
+
+        The worker claims only what it can send at once, so a claimed callback
+        never waits in a local queue while its lease runs out.
+        """
+        settings = self._settings
+        free = settings.delivery_concurrency - len(self._in_flight)
+        if free <= 0:
+            return 0
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "select request_id, attempt_count, first_attempt_at"
+                " from claim_deliveries(%s, %s, make_interval(secs => %s), %s)",
+                (
+                    self._owner,
+                    min(free, settings.delivery_batch),
+                    settings.delivery_lease_s,
+                    settings.delivery_host_cap,
+                ),
+            )
+            deliveries = await cur.fetchall()
+        for delivery in deliveries:
+            task = asyncio.create_task(self._run_attempt(delivery))
+            self._in_flight.add(task)
+            task.add_done_callback(self._in_flight.discard)
+        return len(deliveries)
+
+    async def drain(self) -> None:
+        """Waits for every attempt that has started."""
+        if self._in_flight:
+            await asyncio.gather(*self._in_flight, return_exceptions=True)
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Claims and sends callbacks until ``stop`` is set, then finishes what started."""
+        while not stop.is_set():
+            try:
+                claimed = await self.step()
+            except (psycopg.Error, PoolTimeout) as exc:
+                log.warning("claim_failed", error=type(exc).__name__)
+                await sleep_until_stop(stop, ERROR_SLEEP_S)
+                continue
+            if claimed == 0:
+                await sleep_until_stop(stop, IDLE_SLEEP_S)
+        await self.drain()
+
+    async def _run_attempt(self, delivery: dict[str, Any]) -> None:
+        """Runs one attempt. On an error the lease expires and the callback is claimed again."""
+        try:
+            await self._attempt(delivery)
+        except Exception as exc:  # One bad callback must not stop the worker.
+            request_id = str(delivery["request_id"])
+            log.error("attempt_error", request_id=request_id, error=type(exc).__name__)
+
+    async def _attempt(self, delivery: dict[str, Any]) -> None:
+        request_id = delivery["request_id"]
+        started_at = datetime.now(UTC)
+        started = time.monotonic()
+        request = await self._load_request(request_id)
+        result = await self._send(request)
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        outcome, error_kind, next_attempt_at = self._decide(result, delivery)
+        recorded = await self._record(
+            request_id,
+            outcome,
+            started_at,
+            duration_ms,
+            result.http_status,
+            error_kind,
+            next_attempt_at,
+        )
+        # A worker that lost its lease changes nothing; another worker owns the callback now.
+        log.info(
+            "delivery_attempt" if recorded else "delivery_lease_lost",
+            request_id=str(request_id),
+            attempt=delivery["attempt_count"],
+            outcome=outcome,
+            http_status=result.http_status,
+            error_kind=error_kind,
+            duration_ms=duration_ms,
+        )
+
+    def _decide(
+        self, result: SendResult, delivery: dict[str, Any]
+    ) -> tuple[str, str | None, datetime | None]:
+        """Returns ``(outcome, error_kind, next_attempt_at)`` for ``record_attempt``."""
+        if result.error_kind is None:
+            return "delivered", None, None
+        if not result.retryable:
+            return "dead", result.error_kind, None
+        decision = decide_retry(
+            result.error_kind,
+            delivery["attempt_count"],
+            delivery["first_attempt_at"],
+            datetime.now(UTC),
+            result.retry_after_s,
+            self._settings,
+        )
+        return decision.outcome, decision.error_kind, decision.next_attempt_at
+
+    async def _send(self, request: dict[str, Any]) -> SendResult:
+        """Sends one signed callback and reports what happened. Sends nothing if it must not."""
+        if request["revoked_at"] is not None:
+            return SendResult(None, "key_revoked", retryable=False)
+        try:
+            target = parse_callback_url(request["callback_url"], self._settings)
+        except CallbackUrlError:
+            return SendResult(None, "blocked_url", retryable=False)
+
+        body = callback_body(request)
+        message_id = str(request["id"])
+        timestamp = int(time.time())
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "webhook-id": message_id,
+            "webhook-timestamp": str(timestamp),
+            "webhook-signature": sign(request["webhook_secret"], message_id, timestamp, body),
+        }
+        try:
+            # The outer timeout also bounds a receiver that sends its response forever.
+            async with (
+                asyncio.timeout(self._settings.callback_total_timeout_s),
+                self._session.post(
+                    target.url, data=body, headers=headers, allow_redirects=False
+                ) as response,
+            ):
+                await response.content.read(self._settings.callback_max_response_bytes)
+                response.close()
+                retry_after = response.headers.get("Retry-After")
+                status = response.status
+        except (BlockedAddressError, TimeoutError, aiohttp.ClientError, OSError) as exc:
+            error_kind, retryable = classify_error(exc)
+            return SendResult(None, error_kind, retryable)
+        error_kind, retryable = classify_status(status)
+        retry_after_s = parse_retry_after(retry_after, datetime.now(UTC)) if retryable else None
+        return SendResult(status, error_kind, retryable, retry_after_s)
+
+    async def _load_request(self, request_id: Any) -> dict[str, Any]:
+        """Loads what the callback needs, with the caller's current secret and revocation."""
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "select r.id, r.status, r.digest_hex, r.iterations, r.error, r.callback_url,"
+                " r.created_at, r.finished_at, k.webhook_secret, k.revoked_at"
+                " from requests r join api_keys k on k.id = r.api_key_id where r.id = %s",
+                (request_id,),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise LookupError("The request for a claimed delivery doesn't exist.")
+        return row
+
+    async def _record(
+        self,
+        request_id: Any,
+        outcome: str,
+        started_at: datetime,
+        duration_ms: int,
+        http_status: int | None,
+        error_kind: str | None,
+        next_attempt_at: datetime | None,
+    ) -> bool:
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "select record_attempt(%s, %s, %s, %s, %s, %s::integer, %s::text,"
+                " %s::timestamptz) as recorded",
+                (
+                    request_id,
+                    self._owner,
+                    outcome,
+                    started_at,
+                    duration_ms,
+                    http_status,
+                    error_kind,
+                    next_attempt_at,
+                ),
+            )
+            row = await cur.fetchone()
+        return bool(row and row["recorded"])
+
+
+def _timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+async def main() -> None:
+    configure_logging()
+    settings = get_settings()
+    owner = worker_owner()
+    stop = stop_on_signals()
+    pool = create_pool()
+    await pool.open()
+    session = create_session(settings)
+    log.info("worker_started", owner=owner, concurrency=settings.delivery_concurrency)
+    try:
+        await DeliveryWorker(pool, session, settings, owner).run(stop)
+    finally:
+        await session.close()
+        await pool.close()
+        log.info("worker_stopped", owner=owner)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

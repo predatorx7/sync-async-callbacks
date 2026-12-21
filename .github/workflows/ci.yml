@@ -1,0 +1,43 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  service:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: service
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: callbacks
+          POSTGRES_PASSWORD: callbacks
+          POSTGRES_DB: callbacks
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U callbacks" --health-interval 2s
+          --health-timeout 2s --health-retries 30
+      redis:
+        image: valkey/valkey:8
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pyright
+      - name: Apply the schema
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/ddl.sql -f db/functions.sql
+        env:
+          DATABASE_URL: postgresql://callbacks:callbacks@localhost:5432/callbacks
+      - run: uv run pytest -q
+      - name: Check that api/openapi.json is current
+        run: |
+          uv run python scripts/export_openapi.py
+          git diff --exit-code ../api/openapi.json
