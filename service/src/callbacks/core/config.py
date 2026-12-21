@@ -4,13 +4,23 @@ from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_INPUT_HMAC_KEY = "dev-only-change-me"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    env: str = "dev"  # "dev" or "prod"
+    # "dev" or "prod". The default is "dev" so that a local run needs no setup.
+    # Production must set ENV=prod: "dev" allows the private callback targets
+    # in callback_allow_private, callback ports other than 443, and the
+    # default input_hmac_key.
+    env: str = "dev"
     database_url: str = "postgresql://callbacks:callbacks@localhost:5432/callbacks"
     redis_url: str = "redis://localhost:6379/0"
+    # A Redis command waits up to redis_timeout_s for one of redis_pool_max
+    # connections, and as long again for the connect and for the reply.
+    redis_pool_max: int = 64
+    redis_timeout_s: float = 0.25
     db_pool_max: int = 20
     db_pool_wait_s: float = 0.5
 
@@ -18,7 +28,7 @@ class Settings(BaseSettings):
     # Optional limits per caller: ":rate_per_sec:burst:max_outstanding".
     seed_api_keys: str = ""
     # Keys the input hash, so a leaked database can't be used to guess inputs.
-    input_hmac_key: str = "dev-only-change-me"
+    input_hmac_key: str = DEFAULT_INPUT_HMAC_KEY
 
     # The work
     max_iterations: int = 1_000_000
@@ -60,3 +70,18 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def check_startup_settings(settings: Settings) -> None:
+    """Refuses to start outside dev with a secret that's still the public default.
+
+    Every process calls this once, before it does any work.
+
+    Raises:
+        RuntimeError: ``env`` isn't ``dev`` and ``input_hmac_key`` has its default value.
+    """
+    if settings.env != "dev" and settings.input_hmac_key == DEFAULT_INPUT_HMAC_KEY:
+        raise RuntimeError(
+            "INPUT_HMAC_KEY still has its default value. Set it to a secret value "
+            "of your own, or set ENV=dev for a local run."
+        )

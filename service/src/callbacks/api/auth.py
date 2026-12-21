@@ -13,6 +13,7 @@ from redis.exceptions import RedisError
 from callbacks.api.problems import ProblemError
 from callbacks.api.resources import Res, fetch_one
 from callbacks.core.config import get_settings
+from callbacks.core.signing import decode_secret
 
 _CACHE_TTL_S = 60
 
@@ -107,9 +108,20 @@ async def seed_api_keys(pool: AsyncConnectionPool) -> None:
 
     Each entry is ``name:api_key:webhook_secret``, optionally followed by
     ``:rate_per_sec:burst:max_outstanding`` to override the default limits.
+
+    Raises:
+        RuntimeError: A webhook secret can't sign callbacks. Startup stops
+            here, because every callback for that caller would fail later.
     """
     for entry in filter(None, get_settings().seed_api_keys.split(";")):
         name, api_key, webhook_secret, *limits = entry.strip().split(":")
+        try:
+            decode_secret(webhook_secret)
+        except ValueError:
+            raise RuntimeError(
+                f"SEED_API_KEYS: the webhook secret of the caller {name!r} must be "
+                "whsec_ followed by a base64-encoded key."
+            ) from None
         rate_per_sec, burst, max_outstanding = (
             *(int(value) for value in limits),
             None,

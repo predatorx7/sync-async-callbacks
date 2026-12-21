@@ -12,6 +12,9 @@ from callbacks.core.logging import get_logger
 
 log = get_logger(__name__)
 
+# No wait makes a zero rate pass, so the answer names a long one.
+_ZERO_RATE_RETRY_AFTER_S = 3600
+
 # KEYS[1]: the bucket. ARGV[1]: tokens added per second. ARGV[2]: bucket size.
 # Returns {allowed (1 or 0), milliseconds until one token is available}.
 # The script runs atomically and reads the clock of the Redis server, so
@@ -48,7 +51,12 @@ async def enforce_rate_limit(res: Resources, key: ApiKey) -> None:
 
     When Redis can't be reached the request is allowed. A Redis outage then
     costs protection against bursts, not availability.
+
+    A caller whose rate is zero is always refused. The bucket script divides
+    by the rate, so a zero never reaches it.
     """
+    if key.rate_per_sec <= 0:
+        raise _rate_limited(key, _ZERO_RATE_RETRY_AFTER_S)
     try:
         reply = await res.rate_limit_script(
             keys=[f"rl:{key.id}"], args=[key.rate_per_sec, key.burst]
@@ -58,11 +66,15 @@ async def enforce_rate_limit(res: Resources, key: ApiKey) -> None:
         return
     allowed, retry_ms = cast(tuple[int, int], reply)
     if not allowed:
-        raise ProblemError(
-            429,
-            "rate-limited",
-            "Too many requests",
-            f"This API key allows {key.rate_per_sec} requests per second, "
-            f"with bursts of up to {key.burst}.",
-            headers={"Retry-After": str(max(1, math.ceil(retry_ms / 1000)))},
-        )
+        raise _rate_limited(key, max(1, math.ceil(retry_ms / 1000)))
+
+
+def _rate_limited(key: ApiKey, retry_after_s: int) -> ProblemError:
+    return ProblemError(
+        429,
+        "rate-limited",
+        "Too many requests",
+        f"This API key allows {key.rate_per_sec} requests per second, "
+        f"with bursts of up to {key.burst}.",
+        headers={"Retry-After": str(retry_after_s)},
+    )

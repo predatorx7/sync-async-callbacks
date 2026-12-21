@@ -1,9 +1,10 @@
 """Queue gauges that the API reads at admission.
 
-The API decides whether to accept an async request from these Redis keys
-alone, so admission never queries Postgres. Each key has a short TTL: if the
-publisher stops, the gauges disappear and the API admits requests instead of
-acting on stale numbers.
+The API decides whether to accept an async request from these Redis keys, so
+admission normally doesn't query Postgres. Each key has a short TTL: if the
+publisher stops, the gauges disappear instead of going stale. The API then
+reads the queue age from Postgres itself, and treats a missing count of a
+caller's outstanding requests as zero.
 """
 
 from typing import LiteralString
@@ -12,18 +13,12 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
 
-GAUGE_TTL_S = 5
-OLDEST_QUEUED_AGE_KEY = "gauge:oldest_queued_age_s"
-OUTSTANDING_KEY_PREFIX = "gauge:outstanding:"
-
-# Request ids are time-ordered, so the queued request with the smallest id is
-# the oldest one, and the partial index on queued requests finds it directly.
-_OLDEST_QUEUED_AGE: LiteralString = """
-select coalesce(
-  (select extract(epoch from now() - created_at)::float8
-   from requests where status = 'queued' order by id limit 1),
-  0) as age_s
-"""
+from callbacks.core.gauges import (
+    GAUGE_TTL_S,
+    OLDEST_QUEUED_AGE_KEY,
+    OLDEST_QUEUED_AGE_SQL,
+    outstanding_key,
+)
 
 # Only async requests are ever queued or running, so there's no mode filter.
 # Each branch matches the predicate of one partial index.
@@ -49,7 +44,7 @@ async def publish_gauges(pool: AsyncConnectionPool, redis: Redis) -> None:
     key as zero.
     """
     async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_OLDEST_QUEUED_AGE)
+        await cur.execute(OLDEST_QUEUED_AGE_SQL)
         age_row = await cur.fetchone()
         await cur.execute(_OUTSTANDING)
         outstanding_rows = await cur.fetchall()
@@ -58,6 +53,5 @@ async def publish_gauges(pool: AsyncConnectionPool, redis: Redis) -> None:
     async with redis.pipeline(transaction=False) as pipe:
         pipe.set(OLDEST_QUEUED_AGE_KEY, max(age_s, 0.0), ex=GAUGE_TTL_S)
         for row in outstanding_rows:
-            key = f"{OUTSTANDING_KEY_PREFIX}{row['api_key_id']}"
-            pipe.set(key, int(row["outstanding"]), ex=GAUGE_TTL_S)
+            pipe.set(outstanding_key(row["api_key_id"]), int(row["outstanding"]), ex=GAUGE_TTL_S)
         await pipe.execute()

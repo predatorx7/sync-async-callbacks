@@ -18,7 +18,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from callbacks.core.backoff import decide_retry, parse_retry_after
-from callbacks.core.config import Settings, get_settings
+from callbacks.core.config import Settings, check_startup_settings, get_settings
 from callbacks.core.db import create_pool
 from callbacks.core.logging import configure_logging, get_logger
 from callbacks.core.signing import sign
@@ -28,7 +28,12 @@ from callbacks.core.url_guard import (
     GuardedResolver,
     parse_callback_url,
 )
-from callbacks.workers.runtime import sleep_until_stop, stop_on_signals, worker_owner
+from callbacks.workers.runtime import (
+    retry_write,
+    sleep_until_stop,
+    stop_on_signals,
+    worker_owner,
+)
 
 IDLE_SLEEP_S = 0.1
 ERROR_SLEEP_S = 1.0
@@ -52,7 +57,8 @@ def classify_status(status: int) -> tuple[str | None, bool]:
 
     Only statuses that can change on their own are retried: the receiver is
     busy (408, 429) or broken (5xx). A redirect or another 4xx means the
-    callback URL itself is wrong, and a retry would get the same answer.
+    callback URL itself is wrong, and a retry would get the same answer. So
+    does a 1xx status as the final answer, which isn't a valid reply.
     """
     if 200 <= status < 300:
         return None, False
@@ -62,6 +68,8 @@ def classify_status(status: int) -> tuple[str | None, bool]:
         return "http_5xx", True
     if 300 <= status < 400:
         return "http_3xx", False
+    if status < 200:
+        return "http_1xx", False
     return "http_4xx", False
 
 
@@ -145,7 +153,7 @@ class DeliveryWorker:
             return 0
         async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                "select request_id, attempt_count, first_attempt_at"
+                "select request_id, attempt_count, attempts_before_redelivery, first_attempt_at"
                 " from claim_deliveries(%s, %s, make_interval(secs => %s), %s)",
                 (
                     self._owner,
@@ -186,7 +194,13 @@ class DeliveryWorker:
         await self.drain()
 
     async def _run_attempt(self, delivery: dict[str, Any]) -> None:
-        """Runs one attempt. On an error the lease expires and the callback is claimed again."""
+        """Runs one attempt and keeps any error away from the worker loop.
+
+        An error that reaches this point came from the database: the attempt
+        couldn't be loaded or recorded. The callback stays ``in_flight`` under
+        its lease, and a worker claims it again once the lease expires. That
+        claim counts as the next attempt, so the trace can skip a number.
+        """
         try:
             await self._attempt(delivery)
         except Exception as exc:  # One bad callback must not stop the worker.
@@ -198,7 +212,14 @@ class DeliveryWorker:
         started_at = datetime.now(UTC)
         started = time.monotonic()
         request = await self._load_request(request_id)
-        result = await self._send(request)
+        try:
+            result = await self._send(request)
+        except Exception as exc:
+            # A send that fails in a way nobody planned for is still an attempt.
+            # Recording it as a retry lets the attempt limit and the deadline end
+            # the delivery. Dropping it would repeat the same failure every lease.
+            log.error("send_error", request_id=str(request_id), error=type(exc).__name__)
+            result = SendResult(None, "internal_error", retryable=True)
         duration_ms = int((time.monotonic() - started) * 1000)
 
         outcome, error_kind, next_attempt_at = self._decide(result, delivery)
@@ -211,7 +232,8 @@ class DeliveryWorker:
             error_kind,
             next_attempt_at,
         )
-        # A worker that lost its lease changes nothing; another worker owns the callback now.
+        # False means this worker no longer held the lease: another worker owns the
+        # callback now, or an earlier try of this write went through.
         log.info(
             "delivery_attempt" if recorded else "delivery_lease_lost",
             request_id=str(request_id),
@@ -232,7 +254,8 @@ class DeliveryWorker:
             return "dead", result.error_kind, None
         decision = decide_retry(
             result.error_kind,
-            delivery["attempt_count"],
+            # A redelivery starts the retry limits over, but not the attempt numbers.
+            delivery["attempt_count"] - delivery["attempts_before_redelivery"],
             delivery["first_attempt_at"],
             datetime.now(UTC),
             result.retry_after_s,
@@ -259,6 +282,8 @@ class DeliveryWorker:
             "webhook-timestamp": str(timestamp),
             "webhook-signature": sign(request["webhook_secret"], message_id, timestamp, body),
         }
+        status: int | None = None
+        retry_after: str | None = None
         try:
             # The outer timeout also bounds a receiver that sends its response forever.
             async with (
@@ -267,13 +292,16 @@ class DeliveryWorker:
                     target.url, data=body, headers=headers, allow_redirects=False
                 ) as response,
             ):
+                status = response.status
+                retry_after = response.headers.get("Retry-After")
                 await response.content.read(self._settings.callback_max_response_bytes)
                 response.close()
-                retry_after = response.headers.get("Retry-After")
-                status = response.status
         except (BlockedAddressError, TimeoutError, aiohttp.ClientError, OSError) as exc:
-            error_kind, retryable = classify_error(exc)
-            return SendResult(None, error_kind, retryable)
+            # The status line is the receiver's answer. A body that stalls or
+            # breaks after it doesn't change the outcome.
+            if status is None:
+                error_kind, retryable = classify_error(exc)
+                return SendResult(None, error_kind, retryable)
         error_kind, retryable = classify_status(status)
         retry_after_s = parse_retry_after(retry_after, datetime.now(UTC)) if retryable else None
         return SendResult(status, error_kind, retryable, retry_after_s)
@@ -302,23 +330,29 @@ class DeliveryWorker:
         error_kind: str | None,
         next_attempt_at: datetime | None,
     ) -> bool:
-        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                "select record_attempt(%s, %s, %s, %s, %s, %s::integer, %s::text,"
-                " %s::timestamptz) as recorded",
-                (
-                    request_id,
-                    self._owner,
-                    outcome,
-                    started_at,
-                    duration_ms,
-                    http_status,
-                    error_kind,
-                    next_attempt_at,
-                ),
-            )
-            row = await cur.fetchone()
-        return bool(row and row["recorded"])
+        """Saves the outcome of an attempt. Returns false if the lease was lost."""
+        params = (
+            request_id,
+            self._owner,
+            outcome,
+            started_at,
+            duration_ms,
+            http_status,
+            error_kind,
+            next_attempt_at,
+        )
+
+        async def write() -> bool:
+            async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "select record_attempt(%s, %s, %s, %s, %s, %s::integer, %s::text,"
+                    " %s::timestamptz) as recorded",
+                    params,
+                )
+                row = await cur.fetchone()
+            return bool(row and row["recorded"])
+
+        return await retry_write(write)
 
 
 def _timestamp(value: datetime) -> str:
@@ -328,6 +362,7 @@ def _timestamp(value: datetime) -> str:
 async def main() -> None:
     configure_logging()
     settings = get_settings()
+    check_startup_settings(settings)
     owner = worker_owner()
     stop = stop_on_signals()
     pool = create_pool()

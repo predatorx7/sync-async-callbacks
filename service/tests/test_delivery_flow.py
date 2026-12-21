@@ -26,6 +26,7 @@ from callbacks.workers.delivery import DeliveryWorker, create_session
 
 WEBHOOK_SECRET = "whsec_ZGVsaXZlcnktZmxvdy10ZXN0"  # noqa: S105 - a test value
 KNOWN_DIGEST = "3d2e0ebf91ec913770ac9ef3e588ea7f9d96cc14c791d234aececae9ede50742"
+STALL_S = 1.0
 
 
 class Receiver:
@@ -36,10 +37,19 @@ class Receiver:
         self.scripts: dict[str, list[int]] = {"/flaky": [503, 200], "/gone": [404]}
         self.port = 0
 
-    async def handle(self, request: web.Request) -> web.Response:
+    async def handle(self, request: web.Request) -> web.StreamResponse:
         self.calls.append((request.path, dict(request.headers), await request.read()))
+        if request.path == "/stall":
+            return await self._stall(request)
         script = self.scripts.get(request.path, [])
         return web.Response(status=script.pop(0) if script else 200)
+
+    async def _stall(self, request: web.Request) -> web.StreamResponse:
+        """Sends the 200 status and headers, then keeps the body open past the timeout."""
+        response = web.StreamResponse(status=200)
+        await response.prepare(request)
+        await asyncio.sleep(STALL_S)
+        return response
 
     def calls_for(self, request_id: uuid.UUID) -> list[tuple[str, dict[str, str], bytes]]:
         return [call for call in self.calls if call[1]["webhook-id"] == str(request_id)]
@@ -337,3 +347,111 @@ async def test_job_with_expired_lease_is_claimed_and_completed_again(
         "attempts": 2,
         "lease_owner": None,
     }
+
+
+async def test_unexpected_send_error_is_recorded_as_a_retry(
+    pool: AsyncConnectionPool,
+    receiver: Receiver,
+    api_key_id: uuid.UUID,
+    compute: ComputeWorker,
+    delivery: DeliveryWorker,
+) -> None:
+    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/ok")
+    await compute_job(pool, compute, request_id)
+    async with pool.connection() as conn:
+        # Not valid base64, so signing raises an error that no handler expects.
+        await conn.execute(
+            "update api_keys set webhook_secret = 'whsec_abc' where id = %s", (api_key_id,)
+        )
+    status = await deliver_until(pool, delivery, request_id, "retry_scheduled", "delivered", "dead")
+    assert status == "retry_scheduled"
+    assert await attempts(pool, request_id) == [(1, "retry", None, "internal_error")]
+    assert receiver.calls == []
+
+
+async def test_stalled_body_after_a_200_status_is_delivered(
+    pool: AsyncConnectionPool,
+    receiver: Receiver,
+    api_key_id: uuid.UUID,
+    compute: ComputeWorker,
+) -> None:
+    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/stall")
+    await compute_job(pool, compute, request_id)
+    settings = Settings(
+        env="dev",
+        callback_allow_private=f"localhost:{receiver.port}",
+        callback_total_timeout_s=STALL_S / 4,
+    )
+    async with create_session(settings) as session:
+        impatient = DeliveryWorker(pool, session, settings, f"test-delivery-{uuid.uuid4().hex}")
+        status = await deliver_until(pool, impatient, request_id, "retry_scheduled", "delivered")
+    assert status == "delivered"
+    assert await attempts(pool, request_id) == [(1, "delivered", 200, None)]
+
+
+async def test_redelivery_continues_the_attempt_numbers(
+    pool: AsyncConnectionPool,
+    receiver: Receiver,
+    api_key_id: uuid.UUID,
+    compute: ComputeWorker,
+    delivery: DeliveryWorker,
+) -> None:
+    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/gone")
+    await compute_job(pool, compute, request_id)
+    assert await deliver_until(pool, delivery, request_id, "delivered", "dead") == "dead"
+
+    queued = await fetch_one(pool, "select redeliver(%s, %s) as queued", request_id, api_key_id)
+    assert queued["queued"]
+    assert await deliver_until(pool, delivery, request_id, "delivered", "dead") == "delivered"
+    assert await attempts(pool, request_id) == [
+        (1, "dead", 404, "http_4xx"),
+        (2, "delivered", 200, None),
+    ]
+
+
+async def test_host_at_its_cap_does_not_hide_other_hosts(pool: AsyncConnectionPool) -> None:
+    """Host A is at the cap and has a long, old backlog. Host B's newer callbacks still go out.
+
+    Everything happens in one transaction that's rolled back, so the claim
+    leaves no trace in the shared database. The rows are older than any real
+    row, so the claim reaches them first.
+    """
+    host_cap = limit = 3
+    tag = uuid.uuid4().hex
+    host_a, host_b = f"a-{tag}.test", f"b-{tag}.test"
+
+    async def add(conn: psycopg.AsyncConnection[Any], host: str, status: str, age: str) -> None:
+        await conn.execute(
+            "with key as (select id from api_keys where name = %(tag)s), request as ("
+            "  insert into requests (api_key_id, mode, status, input_hmac, salt, iterations,"
+            "    callback_url, callback_host)"
+            "  select id, 'async', 'succeeded', ''::bytea, 's', 1, 'https://' || %(host)s, %(host)s"
+            "  from key returning id, api_key_id)"
+            " insert into deliveries (request_id, api_key_id, callback_host, status,"
+            "   next_attempt_at, lease_owner, lease_expires_at)"
+            " select id, api_key_id, %(host)s, %(status)s::delivery_status,"
+            "   now() - %(age)s::interval,"
+            "   case when %(status)s = 'in_flight' then 'other-worker' end,"
+            "   case when %(status)s = 'in_flight' then now() + interval '1 minute' end"
+            " from request",
+            {"tag": tag, "host": host, "status": status, "age": age},
+        )
+
+    async with pool.connection() as conn, conn.transaction(force_rollback=True):
+        await conn.execute(
+            "insert into api_keys (name, key_hash, webhook_secret)"
+            " values (%s, sha256(%s::bytea), %s)",
+            (tag, tag, WEBHOOK_SECRET),
+        )
+        for _ in range(host_cap):
+            await add(conn, host_a, "in_flight", "30 years")
+        for _ in range(limit * 4 + 1):  # More than one claim looks at.
+            await add(conn, host_a, "pending", "30 years")
+        for _ in range(limit):
+            await add(conn, host_b, "pending", "29 years")
+        cursor = await conn.execute(
+            "select callback_host from claim_deliveries('test-owner', %s, interval '1 minute', %s)",
+            (limit, host_cap),
+        )
+        claimed = [row["callback_host"] for row in await cursor.fetchall()]  # pyright: ignore
+    assert claimed == [host_b] * limit

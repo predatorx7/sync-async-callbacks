@@ -33,7 +33,8 @@ def retry_delay_s(
     past ``retry_cap_s``: a receiver can't park a delivery for days.
 
     Args:
-        attempt: The number of attempts made so far, starting at 1.
+        attempt: The number of attempts made so far in the current retry
+            window, starting at 1.
         retry_after_s: The receiver's ``Retry-After``, in seconds, if it sent one.
         settings: The retry limits.
         uniform: The random source. Tests replace it.
@@ -59,6 +60,8 @@ def decide_retry(
 
     A delivery ends when it has used ``retry_max_attempts``, or when the next
     attempt would start after the deadline that counts from the first attempt.
+    Both limits apply to the current retry window: ``attempt`` and
+    ``first_attempt_at`` start over when a caller queues a dead callback again.
     """
     if attempt >= settings.retry_max_attempts:
         return RetryDecision("dead", error_kind, None)
@@ -77,7 +80,8 @@ def parse_retry_after(value: str | None, now: datetime) -> float | None:
     if value is None:
         return None
     value = value.strip()
-    if value.isdigit():
+    # str.isdigit also accepts digits such as "²", which float() rejects.
+    if value.isascii() and value.isdigit():
         return float(value)
     try:
         when = parsedate_to_datetime(value)

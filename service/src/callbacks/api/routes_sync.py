@@ -35,8 +35,10 @@ async def _derive_in_slot(res: Resources, body: SyncRequest) -> str:
 
     Waiting briefly for a slot smooths short bursts. Past that, a fast 503
     is better for the caller than a request that queues without a bound.
-    The slot is released when the work ends, not when the request does, so
-    a client that disconnects can't free a slot that is still in use.
+    The work runs in a thread that can't be interrupted, so it keeps its
+    slot until it ends, even if the request is cancelled first. That's why
+    the work's own completion releases the slot, not the request handler:
+    the number of taken slots always equals the number of running threads.
     """
     try:
         async with asyncio.timeout(get_settings().sync_slot_wait_s):

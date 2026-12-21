@@ -56,6 +56,9 @@ create table deliveries (
   callback_host     text not null,
   status            delivery_status not null default 'pending',
   attempt_count     integer not null default 0,
+  -- attempt_count at the last redelivery. Attempts after it count against
+  -- the retry limits; first_attempt_at is the start of that same window.
+  attempts_before_redelivery  integer not null default 0,
   next_attempt_at   timestamptz not null default now(),
   first_attempt_at  timestamptz,
   lease_owner       text,

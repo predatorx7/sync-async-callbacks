@@ -17,11 +17,17 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from callbacks.core import work
-from callbacks.core.config import Settings, get_settings
+from callbacks.core.config import Settings, check_startup_settings, get_settings
 from callbacks.core.db import create_pool
 from callbacks.core.logging import configure_logging, get_logger
+from callbacks.core.redis_client import create_redis
 from callbacks.workers.gauges import publish_gauges
-from callbacks.workers.runtime import sleep_until_stop, stop_on_signals, worker_owner
+from callbacks.workers.runtime import (
+    retry_write,
+    sleep_until_stop,
+    stop_on_signals,
+    worker_owner,
+)
 
 IDLE_SLEEP_S = 0.1
 ERROR_SLEEP_S = 1.0
@@ -97,7 +103,12 @@ class ComputeWorker:
         await self.drain()
 
     async def _run_job(self, job: dict[str, Any]) -> None:
-        """Runs one job. On an error the lease expires and the job is claimed again."""
+        """Runs one job and keeps any error away from the worker loop.
+
+        A job that fails here stays ``running`` under its lease. Once the lease
+        expires, a worker claims it again, which counts as another attempt.
+        After ``job_max_attempts`` attempts the job is failed for good.
+        """
         try:
             await self._process(job)
         except Exception as exc:  # One bad job must not stop the worker.
@@ -110,7 +121,9 @@ class ComputeWorker:
             changed = await self._finish(
                 "select fail_job(%s, %s) as changed", request_id, Jsonb(problem)
             )
-            log.warning("job_failed", request_id=str(request_id), changed=changed)
+            log.warning(
+                "job_failed" if changed else "job_already_finished", request_id=str(request_id)
+            )
             return
         loop = asyncio.get_running_loop()
         digest_hex = await loop.run_in_executor(
@@ -119,14 +132,20 @@ class ComputeWorker:
         changed = await self._finish(
             "select complete_job(%s, %s) as changed", request_id, digest_hex
         )
-        # False means another worker finished the job first, after this lease expired.
-        log.info("job_succeeded", request_id=str(request_id), changed=changed)
+        # False means the job was no longer running: another worker finished it
+        # after this lease expired, or an earlier try of this write went through.
+        log.info("job_succeeded" if changed else "job_already_finished", request_id=str(request_id))
 
     async def _finish(self, query: LiteralString, request_id: Any, value: Any) -> bool:
-        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(query, (request_id, value))
-            row = await cur.fetchone()
-        return bool(row and row["changed"])
+        """Saves the outcome of a job. Returns false if the job was no longer running."""
+
+        async def write() -> bool:
+            async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(query, (request_id, value))
+                row = await cur.fetchone()
+            return bool(row and row["changed"])
+
+        return await retry_write(write)
 
 
 async def publish_gauges_until(
@@ -144,11 +163,12 @@ async def publish_gauges_until(
 async def main() -> None:
     configure_logging()
     settings = get_settings()
+    check_startup_settings(settings)
     owner = worker_owner()
     stop = stop_on_signals()
     pool = create_pool()
     await pool.open()
-    redis = Redis.from_url(settings.redis_url)  # pyright: ignore[reportUnknownMemberType]
+    redis = create_redis(settings)
     executor = work.create_executor()
     log.info("worker_started", owner=owner, slots=work.worker_count())
     try:

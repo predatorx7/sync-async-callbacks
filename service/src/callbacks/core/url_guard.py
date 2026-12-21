@@ -46,18 +46,33 @@ class BlockedAddressError(CallbackUrlError):
     """
 
 
+# IPv6 ranges whose last 32 bits are an IPv4 address that the packet can end
+# up at: NAT64 (RFC 6052) and the deprecated IPv4-compatible form.
+_EMBEDDED_IPV4_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("::/96"),
+)
+
+_MAX_HOST_CHARS = 253
+_MAX_LABEL_CHARS = 63
+
+
 def is_global_address(address: str) -> bool:
     """Returns whether an IP address is on the public internet.
 
-    An IPv4-mapped IPv6 address (``::ffff:10.0.0.1``) reaches the IPv4 address
-    inside it, so that inner address is the one to check.
+    An IPv6 address that embeds an IPv4 address, such as the IPv4-mapped
+    ``::ffff:10.0.0.1`` or the NAT64 ``64:ff9b::10.0.0.1``, reaches the IPv4
+    address inside it, so that inner address is the one to check.
     """
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif any(ip in network for network in _EMBEDDED_IPV4_NETWORKS):
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return ip.is_global
 
 
@@ -96,6 +111,8 @@ def parse_callback_url(url: str, settings: Settings | None = None) -> ParsedCall
         raise CallbackUrlError("The URL must not contain a user name or password.")
     if not host or port is None:
         raise CallbackUrlError("The URL must have a host.")
+    if not _is_ip_literal(host) and not _has_valid_labels(host):
+        raise CallbackUrlError("The URL's host isn't a valid DNS name.")
 
     allowlisted = is_allowlisted(host, port, settings)
     if parsed.scheme != "https" and not (parsed.scheme == "http" and allowlisted):
@@ -155,6 +172,19 @@ def _is_ip_literal(host: str) -> bool:
     such as ``127.1`` or ``2130706433``, fails that check and is refused.
     """
     return ":" in host or host.replace(".", "").isdigit()
+
+
+def _has_valid_labels(host: str) -> bool:
+    """Returns whether a host name fits the DNS length limits (RFC 1035).
+
+    A name that breaks them can't be looked up: the lookup fails with an
+    encoding error, not with a DNS error. One trailing dot is allowed.
+    """
+    name = host.removesuffix(".")
+    labels = name.split(".")
+    return len(name) <= _MAX_HOST_CHARS and all(
+        1 <= len(label) <= _MAX_LABEL_CHARS for label in labels
+    )
 
 
 def _normalize_host(host: str) -> str:

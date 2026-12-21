@@ -1,6 +1,7 @@
 """Reading a caller's requests, and queueing a dead callback again."""
 
 import hashlib
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -8,7 +9,7 @@ from fastapi import APIRouter, Header, Query, Request, Response
 
 from callbacks.api.deps import Caller
 from callbacks.api.problems import ProblemError, problem_responses
-from callbacks.api.resources import Res, fetch_all, fetch_one
+from callbacks.api.resources import Res, Row, fetch_all, fetch_one
 from callbacks.api.schemas import (
     Delivery,
     DeliveryStatus,
@@ -125,6 +126,16 @@ def _cache_control(detail: RequestDetail) -> str:
     return "private, max-age=3600" if settled else "private, no-cache"
 
 
+def _next_attempt_at(row: Row) -> datetime | None:
+    """Returns when the next attempt is due, or None when no attempt is waiting.
+
+    The column keeps its last value after a callback is delivered or dead,
+    and that past time would read as an attempt still to come.
+    """
+    waiting = row["delivery_status"] in (DeliveryStatus.PENDING, DeliveryStatus.RETRY_SCHEDULED)
+    return row["next_attempt_at"] if waiting else None
+
+
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     if if_none_match is None:
         return False
@@ -184,7 +195,12 @@ async def get_request(
     if row["delivery_status"] is not None:
         attempts = await fetch_all(res.pool, _SELECT_ATTEMPTS, params)
         detail.delivery = Delivery.model_validate(
-            {**row, "status": row["delivery_status"], "attempts": attempts}
+            {
+                **row,
+                "status": row["delivery_status"],
+                "next_attempt_at": _next_attempt_at(row),
+                "attempts": attempts,
+            }
         )
 
     body = detail.model_dump_json(exclude_none=True).encode()
@@ -206,7 +222,8 @@ async def redeliver(request_id: UUID, res: Res, caller: Caller) -> Redelivery:
     """Puts a callback that reached the `dead` state back in the delivery queue.
 
     Use this endpoint after you fix your callback endpoint. The retry
-    schedule starts over. A callback in any other state gets a `409` answer.
+    schedule starts over, and attempt numbers continue from the last one.
+    A callback in any other state gets a `409` answer.
     """
     row = await fetch_one(res.pool, _REDELIVER, {"id": request_id, "api_key_id": caller.id})
     if row is None or not row["queued"]:

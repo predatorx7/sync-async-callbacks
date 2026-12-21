@@ -2,6 +2,9 @@
 # Also start the load-test callback receiver:
 #                              docker compose --profile load up --build
 
+# Every published port is bound to 127.0.0.1, so nothing here is reachable
+# from another machine.
+
 x-service: &service
   build: ./service
   env_file: .env.example
@@ -25,7 +28,7 @@ services:
       - ./service/db/ddl.sql:/docker-entrypoint-initdb.d/01-ddl.sql:ro
       - ./service/db/functions.sql:/docker-entrypoint-initdb.d/02-functions.sql:ro
       - pgdata:/var/lib/postgresql
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U callbacks -d callbacks"]
       interval: 2s
@@ -34,7 +37,7 @@ services:
 
   redis:
     image: valkey/valkey:8
-    ports: ["6379:6379"]
+    ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 2s
@@ -46,7 +49,7 @@ services:
     command: >
       uvicorn callbacks.api.app:app --host 0.0.0.0 --port 8000
       --limit-concurrency 2000 --timeout-keep-alive 75 --no-access-log
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
 
   compute-worker:
     <<: *service
@@ -60,7 +63,7 @@ services:
   receiver:
     profiles: [load]
     build: ./load/receiver
-    ports: ["9000:9000"]
+    ports: ["127.0.0.1:9000:9000"]
     environment:
       WEBHOOK_SECRETS: whsec_ZGVtby1zZWNyZXQtb25l,whsec_ZGVtby1zZWNyZXQtdHdv,whsec_bG9hZC1zZWNyZXQ=
     volumes:

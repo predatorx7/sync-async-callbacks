@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import json
 import os
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 
@@ -21,10 +22,12 @@ def input_hmac(text: str, salt: str, iterations: int, callback_url: str | None) 
     """Returns a keyed hash of the whole input.
 
     It identifies an input after the text itself has been cleared, and it's
-    what an idempotency key is compared against.
+    what an idempotency key is compared against. The fields are hashed as a
+    JSON array: JSON escapes the fields, so two different inputs can't produce
+    the same message, which joining them with a separator character can.
     """
     key = get_settings().input_hmac_key.encode()
-    message = "\x1f".join([text, salt, str(iterations), callback_url or ""]).encode()
+    message = json.dumps([text, salt, iterations, callback_url], separators=(",", ":")).encode()
     return hmac.new(key, message, hashlib.sha256).digest()
 
 

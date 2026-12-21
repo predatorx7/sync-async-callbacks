@@ -64,6 +64,11 @@ def test_accepts_public_https_url() -> None:
         "https://127.0.0.1/hook",  # literal addresses never reach the resolver
         "https://[::1]/hook",
         "https://[::ffff:10.0.0.1]/hook",
+        "https://[64:ff9b::10.0.0.1]/hook",  # NAT64 with a private address inside
+        "https://[::10.0.0.1]/hook",  # IPv4-compatible IPv6
+        "https://" + "a" * 64 + ".com/hook",  # a label over 63 characters
+        "https://a..b.com/hook",  # an empty label
+        "https://" + ".".join(["a" * 60] * 5) + "/hook",  # a name over 253 characters
         "https://2130706433/hook",  # 127.0.0.1 as one number
         "https://127.1/hook",  # short form of 127.0.0.1
     ],
@@ -94,6 +99,9 @@ def test_dev_allowlist_permits_exactly_its_host_and_port() -> None:
         ["fe80::1"],  # IPv6 link-local
         ["::ffff:10.0.0.1"],  # IPv4-mapped IPv6, private inside
         ["::ffff:169.254.169.254"],
+        ["64:ff9b::a00:1"],  # NAT64 (RFC 6052), 10.0.0.1 inside
+        ["64:ff9b::a9fe:a9fe"],  # NAT64, 169.254.169.254 inside
+        ["::10.0.0.1"],  # IPv4-compatible IPv6
         ["0.0.0.0"],  # noqa: S104 - an address under test, not a bind
         ["93.184.216.34", "10.0.0.1"],  # one public, one private
         ["2606:4700:4700::1111", "::1"],
@@ -106,7 +114,12 @@ async def test_resolver_refuses_non_global_addresses(addresses: list[str]) -> No
 
 
 async def test_resolver_returns_public_addresses() -> None:
-    addresses = ["93.184.216.34", "2606:4700:4700::1111", "::ffff:93.184.216.34"]
+    addresses = [
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+        "::ffff:93.184.216.34",
+        "64:ff9b::5db8:d822",  # NAT64 with a public address inside
+    ]
     resolver = GuardedResolver(PROD, inner=StubResolver(addresses))
     results = await resolver.resolve("hooks.example.com", 443, socket.AF_UNSPEC)
     assert [result["host"] for result in results] == addresses

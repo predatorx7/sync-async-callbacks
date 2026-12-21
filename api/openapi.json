@@ -487,7 +487,7 @@
           "Requests"
         ],
         "summary": "Queue a dead callback again",
-        "description": "Puts a callback that reached the `dead` state back in the delivery queue.\n\nUse this endpoint after you fix your callback endpoint. The retry\nschedule starts over. A callback in any other state gets a `409` answer.",
+        "description": "Puts a callback that reached the `dead` state back in the delivery queue.\n\nUse this endpoint after you fix your callback endpoint. The retry\nschedule starts over, and attempt numbers continue from the last one.\nA callback in any other state gets a `409` answer.",
         "operationId": "redeliver_requests__request_id__redeliver_post",
         "security": [
           {

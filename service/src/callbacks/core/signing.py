@@ -13,6 +13,18 @@ WHSEC_PREFIX = "whsec_"
 SIGNATURE_VERSION = "v1"
 
 
+def decode_secret(secret: str) -> bytes:
+    """Returns the key bytes of a webhook secret.
+
+    Raises:
+        ValueError: The part after ``whsec_`` is empty or isn't valid base64.
+    """
+    key = base64.b64decode(secret.removeprefix(WHSEC_PREFIX), validate=True)
+    if not key:
+        raise ValueError("The webhook secret holds no key.")
+    return key
+
+
 def sign(secret: str, message_id: str, timestamp: int, body: bytes) -> str:
     """Returns the ``webhook-signature`` header value for one attempt.
 
@@ -23,7 +35,7 @@ def sign(secret: str, message_id: str, timestamp: int, body: bytes) -> str:
         timestamp: The ``webhook-timestamp`` header value, in Unix seconds.
         body: The exact bytes that are sent.
     """
-    key = base64.b64decode(secret.removeprefix(WHSEC_PREFIX))
+    key = decode_secret(secret)
     signed = f"{message_id}.{timestamp}.".encode() + body
     digest = hmac.new(key, signed, hashlib.sha256).digest()
     return f"{SIGNATURE_VERSION},{base64.b64encode(digest).decode()}"

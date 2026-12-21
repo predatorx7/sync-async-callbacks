@@ -1,10 +1,11 @@
 -- Queue steps. Workers call these functions; they never write queue state
--- with ad hoc SQL.
+-- with ad hoc SQL. Every function uses "create or replace", so you can apply
+-- this file again to a database that already has them.
 
 -- Claims up to p_limit jobs: queued ones, and running ones whose lease
 -- expired (their worker died). SKIP LOCKED lets workers claim in parallel
 -- without waiting on each other.
-create function claim_jobs(p_owner text, p_limit integer, p_lease interval)
+create or replace function claim_jobs(p_owner text, p_limit integer, p_lease interval)
 returns setof requests
 language sql
 as $$
@@ -40,7 +41,7 @@ $$;
 -- Saves a result and, in the same transaction, creates the callback to send.
 -- The work is deterministic, so any worker may finish a running job; the
 -- status check makes sure only the first one counts.
-create function complete_job(p_id uuid, p_digest_hex text)
+create or replace function complete_job(p_id uuid, p_digest_hex text)
 returns boolean
 language plpgsql
 as $$
@@ -65,7 +66,7 @@ end;
 $$;
 
 -- Marks a job as failed for good. The failure is still delivered.
-create function fail_job(p_id uuid, p_error jsonb)
+create or replace function fail_job(p_id uuid, p_error jsonb)
 returns boolean
 language plpgsql
 as $$
@@ -90,27 +91,32 @@ end;
 $$;
 
 -- Claims up to p_limit callbacks that are due, oldest first, while keeping
--- each callback host at or under p_host_cap callbacks in flight. The cap is
--- approximate when several workers claim at the same instant.
-create function claim_deliveries(
+-- each callback host at or under p_host_cap callbacks in flight. A host that
+-- is already at the cap is left out before the candidates are picked, so a
+-- slow receiver with a long backlog can't hide the callbacks of other hosts.
+-- The cap is approximate when several workers claim at the same instant.
+create or replace function claim_deliveries(
   p_owner text, p_limit integer, p_lease interval, p_host_cap integer)
 returns setof deliveries
 language sql
 as $$
-  with locked as (
-    select request_id, callback_host, next_attempt_at
-    from deliveries
-    where (status in ('pending', 'retry_scheduled') and next_attempt_at <= now())
-       or (status = 'in_flight' and lease_expires_at < now())
-    order by next_attempt_at
-    limit p_limit * 4
-    for update skip locked
-  ),
-  busy as (
+  with busy as (
     select callback_host, count(*) as in_flight
     from deliveries
     where status = 'in_flight' and lease_expires_at >= now()
     group by callback_host
+  ),
+  locked as (
+    select d.request_id, d.callback_host, d.next_attempt_at
+    from deliveries d
+    where ((d.status in ('pending', 'retry_scheduled') and d.next_attempt_at <= now())
+        or (d.status = 'in_flight' and d.lease_expires_at < now()))
+      and not exists (
+        select 1 from busy b
+        where b.callback_host = d.callback_host and b.in_flight >= p_host_cap)
+    order by d.next_attempt_at
+    limit p_limit * 4
+    for update of d skip locked
   ),
   ranked as (
     select l.request_id, l.next_attempt_at,
@@ -139,7 +145,7 @@ $$;
 -- Records the result of one callback attempt and moves the delivery on.
 -- p_outcome is 'delivered', 'retry', or 'dead'. A worker that lost its
 -- lease changes nothing and gets false.
-create function record_attempt(
+create or replace function record_attempt(
   p_request_id uuid, p_owner text, p_outcome text, p_started_at timestamptz,
   p_duration_ms integer, p_http_status integer, p_error_kind text,
   p_next_attempt_at timestamptz)
@@ -176,14 +182,18 @@ end;
 $$;
 
 -- Puts a dead callback back in the queue. Returns false if it isn't dead
--- or doesn't belong to the caller.
-create function redeliver(p_request_id uuid, p_api_key_id uuid)
+-- or doesn't belong to the caller. attempt_count keeps counting, so attempt
+-- numbers in the trace never repeat. The retry limits start over instead:
+-- attempts_before_redelivery marks where the new attempt budget begins, and
+-- clearing first_attempt_at starts a new retry window at the next claim.
+create or replace function redeliver(p_request_id uuid, p_api_key_id uuid)
 returns boolean
 language sql
 as $$
   with updated as (
     update deliveries
-    set status = 'pending', next_attempt_at = now(), attempt_count = 0,
+    set status = 'pending', next_attempt_at = now(),
+        attempts_before_redelivery = attempt_count,
         first_attempt_at = null, last_error = null
     where request_id = p_request_id and api_key_id = p_api_key_id
       and status = 'dead'

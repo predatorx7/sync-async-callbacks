@@ -7,7 +7,6 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from redis.asyncio import Redis
 from scalar_fastapi import (
     get_scalar_api_reference,  # pyright: ignore[reportUnknownVariableType]
 )
@@ -20,13 +19,10 @@ from callbacks.api.problems import register_problem_handlers
 from callbacks.api.ratelimit import TOKEN_BUCKET_LUA
 from callbacks.api.resources import Resources
 from callbacks.core import work
-from callbacks.core.config import get_settings
+from callbacks.core.config import check_startup_settings, get_settings
 from callbacks.core.db import create_pool
 from callbacks.core.logging import configure_logging
-
-# Redis is on the path of every request, but only as an optimization or a
-# guard. A short timeout keeps a slow Redis from slowing every request down.
-_REDIS_TIMEOUT_S = 0.25
+from callbacks.core.redis_client import create_redis
 
 _DESCRIPTION = """
 One piece of work, two ways to ask for it.
@@ -51,13 +47,11 @@ _TAGS = [
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     configure_logging()
     settings = get_settings()
+    check_startup_settings(settings)
+    # Redis is on the path of every request, but only as an optimization or a
+    # guard. Its short timeouts keep a slow Redis from slowing every request down.
     pool = create_pool()
-    redis = Redis.from_url(  # pyright: ignore[reportUnknownMemberType]
-        settings.redis_url,
-        decode_responses=True,
-        socket_timeout=_REDIS_TIMEOUT_S,
-        socket_connect_timeout=_REDIS_TIMEOUT_S,
-    )
+    redis = create_redis(settings)
     executor = work.create_executor()
     await pool.open(wait=True)
     try:

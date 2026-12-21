@@ -74,4 +74,5 @@ def test_retry_after_header_forms() -> None:
     assert parse_retry_after("Tue, 22 Dec 2026 12:01:00 GMT", NOW) == 60
     assert parse_retry_after("Tue, 22 Dec 2026 11:00:00 GMT", NOW) == 0
     assert parse_retry_after("soon", NOW) is None
+    assert parse_retry_after("²", NOW) is None  # a digit to str.isdigit, not to float
     assert parse_retry_after(None, NOW) is None
