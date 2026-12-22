@@ -16,14 +16,14 @@ status=$(curl -s -o /dev/null -w '%{http_code}' "$API_URL/me" \
 
 # 3. If it doesn't, sign up and save the new key and secret.
 if [[ "$status" != 200 ]]; then
-  set -v # print the command that runs next
+  echo "No working key in .env. Calling POST $API_URL/signup"
   curl -sS -X POST "$API_URL/signup" > signup.json
-  set +v
 
   echo "API_URL=$API_URL" > .env
   echo "API_KEY=$(jq -r .api_key signup.json)" >> .env
   echo "WEBHOOK_SECRET=$(jq -r .webhook_secret signup.json)" >> .env
   rm signup.json
+  chmod 600 .env # only you can read the key
 fi
 
 # 4. Show the caller that .env now holds.
