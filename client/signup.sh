@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
-# Makes sure .env holds an API key that works. If it doesn't, signs up a new
-# caller and saves its API key and webhook secret in .env.
+# Makes sure .env holds an API key that works.
+# If it doesn't, signs up a new caller and saves its key and secret in .env.
 
-cd "$(dirname "$0")" || exit 1
-[[ -f .env ]] && source .env
+cd "$(dirname "$0")"
+
+# 1. Load the saved key, if there is one.
+if [[ -f .env ]]; then
+  source .env
+fi
 API_URL="${API_URL:-http://localhost:8000}"
 
-# -f makes curl fail on an HTTP error, such as 401 for a key that's gone.
-if [[ -z "$API_KEY" ]] ||
-  ! curl -sf -o /dev/null "$API_URL/me" -H "Authorization: Bearer $API_KEY"; then
-  caller=$(curl -sS -X POST "$API_URL/signup")
-  jq -e .api_key <<< "$caller" > /dev/null || { jq <<< "$caller"; exit 1; }
-  jq -r '"API_KEY=\(.api_key)", "WEBHOOK_SECRET=\(.webhook_secret)"' <<< "$caller" > .env
-  echo "API_URL=$API_URL" >> .env
-  chmod 600 .env
+# 2. Does the saved key still work? Ask GET /me and look at the status code.
+status=$(curl -s -o /dev/null -w '%{http_code}' "$API_URL/me" \
+  -H "Authorization: Bearer $API_KEY")
+
+# 3. If it doesn't, sign up and save the new key and secret.
+if [[ "$status" != 200 ]]; then
+  set -v # print the command that runs next
+  curl -sS -X POST "$API_URL/signup" > signup.json
+  set +v
+
+  echo "API_URL=$API_URL" > .env
+  echo "API_KEY=$(jq -r .api_key signup.json)" >> .env
+  echo "WEBHOOK_SECRET=$(jq -r .webhook_secret signup.json)" >> .env
+  rm signup.json
 fi
 
+# 4. Show the caller that .env now holds.
 ./me.sh
