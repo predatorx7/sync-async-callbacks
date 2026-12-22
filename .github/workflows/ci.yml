@@ -64,3 +64,20 @@ jobs:
           format: spdx-json
           output-file: sbom.spdx.json
           artifact-name: sbom.spdx.json
+
+  # Validates the OpenTofu files and runs their tests against a mocked AWS
+  # provider. It needs no credentials and creates nothing.
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.13.10
+      - run: tofu fmt -check -recursive
+      - run: tofu init -backend=false -input=false
+      - run: tofu validate
+      - run: tofu test

@@ -59,6 +59,22 @@ You need:
   clones the repository, so a commit that exists only on your machine isn't
   deployed. The commit must contain this `deploy/` directory.
 
+## Check the files without creating anything
+
+```sh
+make deploy-check
+```
+
+This runs `tofu fmt`, `tofu validate`, and `tofu test`. The tests in
+`tests/deploy.tftest.hcl` plan against a mocked AWS provider, so they need no
+credentials. They check that only ports 80 and 443 are open, that the server
+requires IMDSv2 and encrypts its disk, that the DNS names follow the domain,
+and that a bad domain or a non-Graviton instance type is refused. CI runs the
+same checks.
+
+To see what a real apply would create, run `tofu plan -var domain=<domain>`
+with your AWS credentials. A plan reads from AWS and creates nothing.
+
 ## Deploy
 
 1. Set the domain once for this shell. The files never contain it:

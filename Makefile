@@ -52,5 +52,5 @@ migrate:       ## Apply the migrations that the running database doesn't have ye
 schema-check:  ## Fail when the migrations and the declared schema differ.
 	cd service && scripts/schema.sh check
 
-deploy-check:  ## Format-check and validate the OpenTofu files. Creates nothing.
-	cd deploy && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate
+deploy-check:  ## Format-check, validate, and test the OpenTofu files. Creates nothing.
+	cd deploy && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate && tofu test
