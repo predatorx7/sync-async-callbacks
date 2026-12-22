@@ -1,5 +1,8 @@
 # Run it on your Mac
 
+For the architecture diagrams and the design reasoning, see the
+[documentation index in the README](README.md#start-here).
+
 This page takes you from a fresh clone to a working system, a load test, and
 the optional modes. To run and try the service you need Docker, git, make,
 bash, curl, and python3.
@@ -102,6 +105,18 @@ make test
 
 Stop the two workers first, because the tests run their own workers against
 the same database. `make up` starts them again.
+
+## Check the AWS deployment files
+
+```sh
+make deploy-check
+```
+
+This needs [OpenTofu](https://opentofu.org) 1.13 or later
+(`brew install opentofu`) and no AWS account. It validates the files in
+`deploy/` and runs their tests against a mocked AWS provider. The deployment
+has never been applied to a real account. The
+[deployment guide](deploy/README.md) says what that means.
 
 ## If something goes wrong
 

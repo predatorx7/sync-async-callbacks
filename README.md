@@ -13,6 +13,35 @@ the excess quickly instead of slowing down for everyone.
 The job itself is a stand-in for any CPU-heavy task: PBKDF2-HMAC-SHA256 over
 your input, with an iteration count that sets how expensive it is.
 
+## Start here
+
+| If you want to | Read |
+| --- | --- |
+| Run it on your Mac, step by step | [REVIEWER.md](REVIEWER.md) |
+| See the architecture diagrams: system context, containers, request flows, state machines, data model, AWS deployment | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Read why each decision was made, the trade-offs, the edge cases, and what isn't built | [docs/DESIGN.md](docs/DESIGN.md) |
+| Read how AI tools were used, and what was decided by hand | [docs/AI-USAGE.md](docs/AI-USAGE.md) |
+| Browse the API | [api/openapi.json](api/openapi.json), or <http://localhost:8000/docs> when the service runs |
+| Run the load generator and read its report | [load/README.md](load/README.md) |
+| Review the AWS deployment files and their autoscaling | [deploy/README.md](deploy/README.md) |
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Run it locally](#run-it-locally)
+- [Run the load generator](#run-the-load-generator), with [results](#results)
+- [Opt-in features](#opt-in-features)
+  - [Jobs through Debezium and Kafka](#jobs-through-debezium-and-kafka)
+  - [Traces and metrics](#traces-and-metrics)
+  - [Process pool for the hashing](#process-pool-for-the-hashing)
+- [Raising the request rate](#raising-the-request-rate)
+- [Command-line client](#command-line-client)
+- [Deploy to AWS](#deploy-to-aws)
+- [Key design decisions](#key-design-decisions)
+- [Repository layout](#repository-layout)
+- [Development](#development)
+- [Limits](#limits)
+
 ## How it works
 
 ```mermaid
@@ -335,9 +364,17 @@ client/redeliver.sh <id>
 
 ## Deploy to AWS
 
-The `deploy/` directory holds OpenTofu files that run the whole stack on one
-EC2 server, with HTTPS on your own domain. It's one server, not a highly
-available setup. See [the deployment guide](deploy/README.md).
+The `deploy/` directory holds OpenTofu files for a production-shaped
+deployment: three autoscaled services on ECS Fargate behind an Application
+Load Balancer, RDS for PostgreSQL 18 (Multi-AZ), ElastiCache for Valkey,
+Secrets Manager, and CloudWatch. The compute worker scales on the age of the
+oldest queued job, not on CPU.
+
+**The files are validated and tested against a mocked AWS provider, and have
+never been applied to a real account.** `make deploy-check` runs those checks
+without credentials. See [the deployment guide](deploy/README.md) for the
+design, the cost breakdown, and the list of what will most likely need a
+change on the first apply.
 
 ## Key design decisions
 
@@ -385,7 +422,7 @@ service/
   tests/
 client/               one curl script per endpoint
 load/                 k6 scenarios, callback receiver, report script
-deploy/               OpenTofu files for a single-server AWS deployment
+deploy/               OpenTofu files for an autoscaled AWS deployment (tested with mocks, never applied)
 cdc/                  Debezium configuration for the optional transport
 observability/        Grafana dashboard for the optional telemetry
 docs/                 architecture, design, and how AI tools were used
