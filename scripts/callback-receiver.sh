@@ -1,23 +1,19 @@
 #!/usr/bin/env bash
-# Starts a callback receiver on this machine and gives it a public HTTPS
-# address through a Cloudflare quick tunnel (no account needed).
-# Leave it running, and paste the address it prints into the demo.
-# Needs cloudflared: brew install cloudflared
+# Starts a callback receiver on this machine, on port 9100.
+# It prints each callback and saves the last one for verify_signature.py.
+# Stop it with Ctrl-C.
 
-cd "$(dirname "$0")" || exit 1
+cd "$(dirname "$0")"
 
-python3 callback_receiver.py &
-trap 'kill $!' EXIT
+echo "The receiver listens on http://localhost:9100"
+echo
+echo "To give it a public HTTPS address, run this in another terminal:"
+echo
+echo "    cloudflared tunnel --url http://localhost:9100"
+echo
+echo "It prints an address like https://example.trycloudflare.com"
+echo "A new address can take a minute to start working."
+echo
+echo "Waiting for callbacks."
 
-echo "Starting the tunnel. The address can take a minute to appear."
-cloudflared tunnel --url http://localhost:9100 2>&1 |
-  grep --line-buffered -o 'https://[a-z0-9-]*\.trycloudflare\.com' |
-  while read -r url; do
-    # A new address takes a while to appear in DNS, often a minute. Wait
-    # until this machine can look it up, so the first callback gets through.
-    until python3 -c "import socket, sys; socket.getaddrinfo(sys.argv[1], 443, socket.AF_INET)" \
-      "${url#https://}" 2> /dev/null; do
-      sleep 5
-    done
-    echo "Callback address: $url"
-  done
+python3 callback_receiver.py

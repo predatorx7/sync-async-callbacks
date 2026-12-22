@@ -102,9 +102,10 @@ troubleshooting list.
    The script stops before each step. It signs up a caller and saves the
    key in `client/.env`, sends a sync request, and asks for a callback
    address. To get one, run `scripts/callback-receiver.sh` in a second
-   terminal: it starts a receiver on your machine behind a Cloudflare quick
-   tunnel (`brew install cloudflared`). Or press Enter to use the built-in
-   test receiver. The script then sends an async request, shows the delivery
+   terminal to start a receiver on your machine, and
+   `cloudflared tunnel --url http://localhost:9100` in a third to give it a
+   public address (`brew install cloudflared`). Or press Enter to use the
+   built-in test receiver. The script then sends an async request, shows the delivery
    trace, verifies the callback's signature with
    `scripts/verify_signature.py`, shows a refused callback URL, and offers to
    run both load tests.

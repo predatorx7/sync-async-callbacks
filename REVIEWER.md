@@ -35,10 +35,12 @@ read the output:
    webhook secret in `client/.env`. A second run reuses them.
 1. It sends a sync request.
 1. It asks you for a callback address. In a second terminal, run
-   `scripts/callback-receiver.sh`. That starts a small receiver on your Mac
-   and gives it a public HTTPS address through a Cloudflare quick tunnel, with
-   no account needed (`brew install cloudflared`). The address can take a
-   minute to appear. Paste it into the demo. To skip this, press Enter, and
+   `scripts/callback-receiver.sh`. That starts a small receiver on your Mac,
+   on port 9100. In a third terminal, run
+   `cloudflared tunnel --url http://localhost:9100`. That gives the receiver
+   a public HTTPS address through a Cloudflare quick tunnel, with no account
+   needed (`brew install cloudflared`). A new address can take a minute to
+   start working. Paste it into the demo. To skip this, press Enter, and
    the demo uses the test receiver that `make up` started.
 1. It sends an async request with that callback address.
 1. It shows the trace: the job, then every callback attempt.

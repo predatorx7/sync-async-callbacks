@@ -26,7 +26,9 @@ pause
 title "3. Start a receiver for the callback"
 
 echo "In a second terminal, run:   scripts/callback-receiver.sh"
-echo "It prints a public address like https://example.trycloudflare.com"
+echo "In a third terminal, run:    cloudflared tunnel --url http://localhost:9100"
+echo "The tunnel prints a public address like https://example.trycloudflare.com"
+echo "A new address can take a minute to start working."
 read -rp "Paste that address here (or press Enter to use the built-in test receiver): " address
 
 source client/.env
