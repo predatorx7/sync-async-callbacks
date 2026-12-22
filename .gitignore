@@ -21,3 +21,4 @@ load/results/*
 crash.log
 client/.callback.json
 client/.async.json
+client/.env.new
