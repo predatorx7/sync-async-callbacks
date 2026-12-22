@@ -21,6 +21,34 @@ second, independent reviewer and asked it to find gaps and contradictions.
 
 I set the direction and made the calls.
 
+## How much I trusted the output, module by module
+
+Code that an agent writes quickly is code that I haven't read deeply. I can't
+have both speed and deep understanding everywhere, so I chose per module.
+
+**Where a mistake is cheap, the agent owned the code.** I checked that it
+runs and that its output makes sense, and I didn't study every line:
+
+- The load scenarios and the report script.
+- The Grafana dashboard and the diagrams.
+- The mocked tests for the deployment files.
+
+**Where a mistake is expensive or hard to undo, the agent's output was a
+first draft.** I read the change, followed its effect through the rest of the
+request path, and had the tool explain its reasoning before I accepted it:
+
+- Authentication, signup, and key and secret rotation.
+- Callback signing and the guard on callback URLs.
+- The queue: the SQL functions that claim, lease, and complete a job.
+- Delivery: retries, the deadline, and the `dead` state.
+- Rate limiting and admission, which decide what gets refused.
+- The database migrations.
+
+Most of the mistakes listed below were in this second group, and that's where
+the review agent, the tests, and the failure drills went too.
+
+The time that the first group saved is the time I spent on the second.
+
 ## Decisions I made
 
 - No shared state in process memory. It lives in Redis or Postgres.
