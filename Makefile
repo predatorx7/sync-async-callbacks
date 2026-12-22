@@ -12,7 +12,7 @@ down:          ## Stop everything and delete the data.
 logs:          ## Follow the logs of the API and the workers.
 	docker compose logs -f api compute-worker delivery-worker
 
-demo:          ## Send one sync and one async request and show the results.
+demo:          ## A step-by-step tour: signup, sync, async with a callback, load tests.
 	./scripts/demo.sh
 
 check:         ## Lint, format check, and type check.

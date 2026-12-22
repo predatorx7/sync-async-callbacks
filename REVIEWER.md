@@ -28,15 +28,25 @@ make demo
 Redis, and a test receiver for callbacks. A one-shot container applies the
 database migrations first. The first run takes a few minutes.
 
-`make demo` walks through the API in seven numbered steps:
+`make demo` is a step-by-step tour. It stops before each step so that you can
+read the output:
 
-- Step 0 signs up a new caller with `POST /signup` and shows its record. The
-  API key and the webhook secret stay hidden. The script gives the secret to
-  the receiver, so that the receiver can verify the callback.
-- Steps 1 to 4 send one sync request and one async request, then show the
-  delivery record and the signed callback that the receiver got.
-- Steps 5 and 6 show two callback URLs that the service refuses: one at
-  admission, and one at delivery.
+1. It signs up a caller with `POST /signup` and saves the API key and the
+   webhook secret in `client/.env`. A second run reuses them.
+1. It sends a sync request.
+1. It asks you for a callback address. In a second terminal, run
+   `scripts/callback-receiver.sh`. That starts a small receiver on your Mac
+   and gives it a public HTTPS address through a Cloudflare quick tunnel, with
+   no account needed (`brew install cloudflared`). The address can take a
+   minute to appear. Paste it into the demo. To skip this, press Enter, and
+   the demo uses the test receiver that `make up` started.
+1. It sends an async request with that callback address.
+1. It shows the trace: the job, then every callback attempt.
+1. It verifies the callback's signature with `scripts/verify_signature.py`,
+   which recomputes the HMAC from the webhook secret.
+1. It shows a callback URL at a private address being refused.
+1. It offers to run the steady load test, and then the spike test. Both need
+   [k6](https://k6.io) (`brew install k6`).
 
 The API reference is at <http://localhost:8000/docs>. That page loads its
 script from the internet.

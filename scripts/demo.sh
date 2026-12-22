@@ -1,57 +1,87 @@
 #!/usr/bin/env bash
-# Walks through the API: sign up, one sync request, one async request with
-# its callback, and two callback URLs that the service refuses.
-# Needs the stack to be running: make up
-set -euo pipefail
+# A step-by-step tour of the service. It stops before each step so that you
+# can read the output. Start the stack first: make up
+# What it creates (the API key, the webhook secret, the callback address) is
+# saved in client/.env, so a second run reuses it.
 
-BASE_URL="${BASE_URL:-http://localhost:8000}"
-RECEIVER_URL="${RECEIVER_URL:-http://localhost:9000}"
-pretty() { python3 -m json.tool; }
-field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+cd "$(dirname "$0")/.." || exit 1
+
 step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
+pause() { read -rp "Press Enter for the next step. "; }
+set_env() { # set_env NAME value: replaces or adds one line in client/.env
+  grep -v "^$1=" client/.env > client/.env.tmp
+  echo "$1=$2" >> client/.env.tmp
+  mv client/.env.tmp client/.env && chmod 600 client/.env
+}
 
-step "0. Sign up: a new caller gets an API key and a webhook secret"
-caller=$(curl -s -X POST "${BASE_URL}/signup" -d '{"name": "demo"}')
-if ! API_KEY=$(echo "${caller}" | field api_key 2> /dev/null); then
-  echo "${caller}" | pretty
-  exit 1
+step "1. Sign up: get an API key and a webhook secret"
+[[ -f client/.env ]] && source client/.env
+status=$(curl -s -o /dev/null -w '%{http_code}' \
+  -H "Authorization: Bearer $API_KEY" "${API_URL:-http://localhost:8000}/me")
+if [[ "$status" == 200 ]]; then
+  echo "client/.env already holds a caller that works. Using it."
+else
+  client/signup.sh --force || exit 1
+  echo "Saved the API key and the webhook secret in client/.env."
 fi
-echo "Created the caller $(echo "${caller}" | field name). The key and the secret stay hidden."
-# The receiver needs the secret to verify this caller's callbacks.
-curl -s -X POST "${RECEIVER_URL}/admin/secrets" \
-  -d "{\"secret\": \"$(echo "${caller}" | field webhook_secret)\"}" > /dev/null
-auth=(-H "Authorization: Bearer ${API_KEY}" -H "Content-Type: application/json")
+pause
 
-# The caller's own record. It never shows the key or the secret.
-curl -s "${auth[@]}" "${BASE_URL}/me" | pretty
+step "2. Sync: the result comes back in the response"
+client/sync.sh
+pause
 
-step "1. Sync: the result comes back in the response"
-curl -s "${auth[@]}" "${BASE_URL}/sync" \
-  -d '{"text": "hello world", "salt": "demo-salt", "iterations": 100000}' | pretty
+step "3. Start a receiver for the callback"
+echo "In a second terminal, run:   scripts/callback-receiver.sh"
+echo "It prints a public address like https://example.trycloudflare.com"
+read -rp "Paste that address here (or press Enter to use the built-in test receiver): " address
+if [[ -n "$address" ]]; then
+  set_env CALLBACK_URL "${address%/}/cb"
+else
+  set_env CALLBACK_URL "http://receiver:9000/cb"
+fi
+rm -f client/.callback.json
 
-step "2. Async: the service answers 202 at once, with a request id"
-response=$(curl -s "${auth[@]}" "${BASE_URL}/async" \
-  -d '{"text": "hello world", "salt": "demo-salt", "iterations": 100000,
-       "callback_url": "http://receiver:9000/cb"}')
-echo "${response}" | pretty
-id=$(echo "${response}" | field id)
+step "4. Async: the service answers 202 at once, with a request ID"
+response=$(client/async.sh)
+echo "$response"
+id=$(jq -r .id <<< "$response")
+pause
 
-step "3. A moment later: the job is done and the callback is delivered"
-sleep 2
-curl -s "${auth[@]}" "${BASE_URL}/requests/${id}" | pretty
+step "5. The trace: the job, then every callback attempt"
+for _ in $(seq 60); do
+  delivery=$(client/get.sh "$id" | jq -r .delivery.status)
+  [[ "$delivery" == delivered || "$delivery" == dead ]] && break
+  sleep 1
+done
+client/get.sh "$id"
+pause
 
-step "4. What the receiver recorded (signature checked)"
-tail -n 1 load/results/callbacks.jsonl | pretty
+step "6. Verify the callback's signature with the webhook secret"
+if [[ -f client/.callback.json ]]; then
+  python3 scripts/verify_signature.py
+else
+  echo "The built-in test receiver checked the signature:"
+  tail -n 1 load/results/callbacks.jsonl | jq '{id, signature_ok}'
+fi
+pause
 
-step "5. A callback URL that points at a private address is refused"
-curl -s "${auth[@]}" "${BASE_URL}/async" \
-  -d '{"text": "x", "salt": "s", "iterations": 1,
-       "callback_url": "https://169.254.169.254/latest/meta-data/"}' | pretty
+step "7. Abuse: a callback URL at a private address is refused"
+source client/.env
+curl -s -X POST "$API_URL/async" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "text": "x",
+    "salt": "s",
+    "iterations": 1,
+    "callback_url": "https://169.254.169.254/latest/meta-data/"
+  }' | jq
+pause
 
-step "6. A host name that resolves to a private address is blocked at delivery"
-response=$(curl -s "${auth[@]}" "${BASE_URL}/async" \
-  -d '{"text": "x", "salt": "s", "iterations": 1,
-       "callback_url": "https://localhost/cb"}')
-id=$(echo "${response}" | field id)
-sleep 2
-curl -s "${auth[@]}" "${BASE_URL}/requests/${id}" | pretty
+step "8. Load test: a steady 300 requests per second (about 2 minutes)"
+read -rp "Run it? [Y/n] " answer
+[[ "$answer" == [nN]* ]] || make load
+
+step "9. Load test: a spike to 800 requests per second (about 5 minutes)"
+read -rp "Run it? [Y/n] " answer
+[[ "$answer" == [nN]* ]] || make load-spike

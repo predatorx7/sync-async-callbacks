@@ -19,3 +19,4 @@ load/results/*
 *.tfvars.json
 *.tfplan
 crash.log
+client/.callback.json

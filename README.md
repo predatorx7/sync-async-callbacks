@@ -99,9 +99,15 @@ troubleshooting list.
    make demo
    ```
 
-   The script signs up a new caller, sends a sync request and an async
-   request, shows the delivery trace and the signed callback, and shows two
-   callback URLs that the service refuses.
+   The script stops before each step. It signs up a caller and saves the
+   key in `client/.env`, sends a sync request, and asks for a callback
+   address. To get one, run `scripts/callback-receiver.sh` in a second
+   terminal: it starts a receiver on your machine behind a Cloudflare quick
+   tunnel (`brew install cloudflared`). Or press Enter to use the built-in
+   test receiver. The script then sends an async request, shows the delivery
+   trace, verifies the callback's signature with
+   `scripts/verify_signature.py`, shows a refused callback URL, and offers to
+   run both load tests.
 
 1. Browse the API reference at <http://localhost:8000/docs>.
 
@@ -563,7 +569,7 @@ service/
     workers/          compute worker (Postgres and Kafka), delivery worker, gauges
   tests/
 client/               one curl script per endpoint, starting with signup.sh
-scripts/demo.sh       the walk-through that `make demo` runs
+scripts/              demo.sh (the tour that `make demo` runs), a callback receiver, a signature check
 load/                 k6 scenarios, callback receiver, report script
 deploy/               OpenTofu files for an autoscaled AWS deployment (tested with mocks, never applied)
 cdc/                  Debezium configuration for the optional transport
