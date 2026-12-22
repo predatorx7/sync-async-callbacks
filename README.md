@@ -501,6 +501,13 @@ publications, so write a change to `outbox_pub` by hand.
 
 - The load numbers come from one laptop that also ran the load generator.
   They show behavior under overload, not the capacity of a production setup.
+- The typed query code costs some speed under overload. sqlc's Python plugin
+  runs every statement through SQLAlchemy, which adds about 0.1 ms of CPU to
+  each one. The SQL itself is unchanged. At a steady 300 requests per second
+  nothing changes. In the 800-per-second spike, about 2% fewer sync requests
+  are accepted, and the slowest 5% of `POST /async` answers take 56 to 249 ms
+  where they took about 30 ms. More API processes recover it. See
+  [the persistence decision](docs/DESIGN.md) for the measurements.
 - Retention isn't built: finished requests stay in the database.
 - A request with an unknown API key costs one database lookup before any rate
   limit applies. A production setup puts a per-address limit in front.
