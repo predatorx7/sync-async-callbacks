@@ -7,8 +7,7 @@ import signal
 import socket
 from collections.abc import Awaitable, Callable
 
-import psycopg
-from psycopg_pool import PoolTimeout
+from callbacks.core.db import DatabaseError
 
 WRITE_ATTEMPTS = 3
 WRITE_RETRY_SLEEP_S = 0.2
@@ -43,11 +42,26 @@ async def retry_write[T](write: Callable[[], Awaitable[T]]) -> T:
     state first, so a retry after a write that did go through changes nothing.
 
     Raises:
-        psycopg.Error, PoolTimeout: The last attempt failed too.
+        sqlalchemy.exc.DBAPIError, sqlalchemy.exc.TimeoutError: The last attempt failed too.
     """
     for _ in range(WRITE_ATTEMPTS - 1):
         try:
             return await write()
-        except (psycopg.Error, PoolTimeout):
+        except DatabaseError:
             await asyncio.sleep(WRITE_RETRY_SLEEP_S)
     return await write()
+
+
+def required[T](value: T | None, what: str) -> T:
+    """Returns a column value that the queue's own rules say is set.
+
+    The schema lets these columns be null, because they're empty in other
+    states of the row, so the generated types say they can be. A claimed job
+    always has its text, and a callback always has a URL.
+
+    Raises:
+        LookupError: The value is missing.
+    """
+    if value is None:
+        raise LookupError(f"A claimed row has no {what}.")
+    return value

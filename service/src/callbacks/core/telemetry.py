@@ -11,24 +11,32 @@ request, the job, and every callback attempt.
 """
 
 import os
-from typing import Literal
+import re
+from typing import Any, Literal
 
 from opentelemetry import metrics, trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.instrumentation.psycopg import PsycopgInstrumentor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON, ParentBased
+from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from sqlalchemy import event
+from sqlalchemy.engine import ExceptionContext
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 
 RefusalReason = Literal["rate_limited", "queue_delay", "caller_quota", "sync_busy"]
+
+# The name that sqlc puts at the top of every generated statement.
+_QUERY_NAME = re.compile(r"-- name: (\w+)")
+_SPAN_KEY = "callbacks_span"
 
 _propagator = TraceContextTextMapPropagator()
 _meter = metrics.get_meter("callbacks")
@@ -68,7 +76,7 @@ queue_depth = _meter.create_gauge(
 def configure_telemetry(service_name: str, *, sample_root_spans: bool = True) -> bool:
     """Turns telemetry on if an OTLP endpoint is set. Returns whether it's on.
 
-    Call it once per process, before the process opens its database pool.
+    Call it once per process, before the process creates its database engine.
     An unset or empty ``OTEL_EXPORTER_OTLP_ENDPOINT`` means off.
 
     Spans and metrics leave over OTLP/HTTP from background threads. The span
@@ -82,7 +90,7 @@ def configure_telemetry(service_name: str, *, sample_root_spans: bool = True) ->
             bury the traces of real requests. A span that continues a
             request's trace is always kept.
     """
-    if not os.environ.get(ENDPOINT_ENV, "").strip():
+    if not telemetry_enabled():
         return False
     # The stable HTTP conventions leave the host name out of metric attributes.
     os.environ.setdefault("OTEL_SEMCONV_STABILITY_OPT_IN", "http")
@@ -95,10 +103,47 @@ def configure_telemetry(service_name: str, *, sample_root_spans: bool = True) ->
 
     reader = PeriodicExportingMetricReader(OTLPMetricExporter())
     metrics.set_meter_provider(MeterProvider(resource=resource, metric_readers=[reader]))
-
-    # Spans carry the SQL text with placeholders, never the parameter values.
-    PsycopgInstrumentor().instrument()
     return True
+
+
+def telemetry_enabled() -> bool:
+    """Returns whether an OTLP endpoint is set, which is what turns telemetry on."""
+    return bool(os.environ.get(ENDPOINT_ENV, "").strip())
+
+
+def trace_statements(engine: AsyncEngine) -> None:
+    """Records one span for each statement that the engine runs.
+
+    A span is named after its query in ``db/queries``, and carries the SQL
+    text with placeholders. It never carries the parameter values, the
+    database address, or the text of an error, which can quote the values.
+    """
+    event.listen(engine.sync_engine, "before_cursor_execute", _start_statement_span)
+    event.listen(engine.sync_engine, "after_cursor_execute", _end_statement_span)
+    event.listen(engine.sync_engine, "handle_error", _fail_statement_span)
+
+
+def _start_statement_span(
+    conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool
+) -> None:
+    named = _QUERY_NAME.match(statement)
+    name = named.group(1) if named else statement.split(maxsplit=1)[0].lower()
+    attributes = {"db.system.name": "postgresql", "db.query.text": statement}
+    span = tracer.start_span(name, kind=SpanKind.CLIENT, attributes=attributes)
+    setattr(context, _SPAN_KEY, span)
+
+
+def _end_statement_span(
+    conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool
+) -> None:
+    getattr(context, _SPAN_KEY).end()
+
+
+def _fail_statement_span(error: ExceptionContext) -> None:
+    span = getattr(error.execution_context, _SPAN_KEY, None)
+    if span is not None:
+        span.set_status(StatusCode.ERROR, type(error.original_exception).__name__)
+        span.end()
 
 
 def current_traceparent() -> str | None:

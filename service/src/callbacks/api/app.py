@@ -21,7 +21,7 @@ from callbacks.api.ratelimit import TOKEN_BUCKET_LUA
 from callbacks.api.resources import Resources
 from callbacks.core import work
 from callbacks.core.config import check_startup_settings, get_settings
-from callbacks.core.db import create_pool
+from callbacks.core.db import create_engine
 from callbacks.core.logging import configure_logging
 from callbacks.core.redis_client import create_redis
 from callbacks.core.telemetry import configure_telemetry
@@ -52,14 +52,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     check_startup_settings(settings)
     # Redis is on the path of every request, but only as an optimization or a
     # guard. Its short timeouts keep a slow Redis from slowing every request down.
-    pool = create_pool()
+    engine = create_engine()
     redis = create_redis(settings)
     executor = work.create_executor()
-    await pool.open(wait=True)
     try:
-        await seed_api_keys(pool)
+        await seed_api_keys(engine)
         app.state.resources = Resources(
-            pool=pool,
+            engine=engine,
             redis=redis,
             rate_limit_script=redis.register_script(TOKEN_BUCKET_LUA),
             executor=executor,
@@ -69,7 +68,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     finally:
         executor.shutdown()
         await redis.aclose()
-        await pool.close()
+        await engine.dispose()
 
 
 app = FastAPI(

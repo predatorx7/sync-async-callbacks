@@ -9,17 +9,17 @@ age gauge is missing.
 import math
 from typing import cast
 
-import psycopg
-from psycopg_pool import PoolTimeout
 from redis.exceptions import RedisError
 
 from callbacks.api.auth import ApiKey
 from callbacks.api.problems import ProblemError
-from callbacks.api.resources import Resources, fetch_one
+from callbacks.api.resources import Resources
 from callbacks.core.config import get_settings
-from callbacks.core.gauges import OLDEST_QUEUED_AGE_KEY, OLDEST_QUEUED_AGE_SQL, outstanding_key
+from callbacks.core.db import DatabaseError, connect
+from callbacks.core.gauges import OLDEST_QUEUED_AGE_KEY, outstanding_key
 from callbacks.core.logging import get_logger
 from callbacks.core.telemetry import count_refusal
+from callbacks.queries import gauges
 
 log = get_logger(__name__)
 
@@ -55,11 +55,11 @@ async def _queue_age_from_postgres(res: Resources) -> float | None:
     check working then.
     """
     try:
-        row = await fetch_one(res.pool, OLDEST_QUEUED_AGE_SQL, {})
-    except (psycopg.Error, PoolTimeout) as exc:
+        async with connect(res.engine) as conn:
+            return await gauges.AsyncQuerier(conn).get_oldest_queued_age()
+    except DatabaseError as exc:
         log.warning("admission_unavailable", error=type(exc).__name__)
         return None
-    return float(row["age_s"]) if row else None
 
 
 async def admit(res: Resources, key: ApiKey) -> None:

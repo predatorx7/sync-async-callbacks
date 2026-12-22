@@ -4,13 +4,13 @@ from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from typing import Any
 
-import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
+from callbacks.core.db import DatabaseUnavailableError
 from callbacks.core.logging import get_logger
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
@@ -140,8 +140,8 @@ async def _on_http_error(request: Request, exc: Exception) -> JSONResponse:
 async def _on_database_error(request: Request, exc: Exception) -> JSONResponse:
     """Turns a busy or unreachable database into a fast, retryable answer.
 
-    A pool timeout is an ``OperationalError``, so this covers the case where
-    every connection is in use.
+    It handles every class in ``DatabaseUnavailableError``: a lost or refused
+    connection, and a pool whose connections are all in use.
     """
     log.warning("database_unavailable", error=type(exc).__name__, path=request.url.path)
     return problem_response(
@@ -169,7 +169,8 @@ def register_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ProblemError, _on_problem)
     app.add_exception_handler(RequestValidationError, _on_validation_error)
     app.add_exception_handler(HTTPException, _on_http_error)
-    app.add_exception_handler(psycopg.OperationalError, _on_database_error)
+    for error in DatabaseUnavailableError:
+        app.add_exception_handler(error, _on_database_error)
     app.add_exception_handler(Exception, _on_unexpected_error)
 
 

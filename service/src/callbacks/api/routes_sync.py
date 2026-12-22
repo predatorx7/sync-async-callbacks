@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -13,22 +14,11 @@ from callbacks.api.resources import Res, Resources
 from callbacks.api.schemas import SyncRequest, SyncResult
 from callbacks.core import work
 from callbacks.core.config import get_settings
+from callbacks.core.db import connect
 from callbacks.core.telemetry import count_refusal, job_duration
+from callbacks.queries import requests
 
 router = APIRouter(tags=["Work"])
-
-# Both timestamps come from the database clock, so that they compare
-# correctly with each other and with every other row.
-_INSERT_RESULT = """
-insert into requests
-  (api_key_id, mode, status, input_hmac, salt, iterations, digest_hex,
-   created_at, started_at, finished_at)
-select
-  %(api_key_id)s, 'sync', 'succeeded', %(input_hmac)s, %(salt)s, %(iterations)s,
-  %(digest_hex)s, received.at, received.at, now()
-from (select now() - make_interval(secs => %(elapsed_s)s) as at) received
-returning id, mode, status, digest_hex, iterations, created_at, finished_at
-"""
 
 
 async def _derive_in_slot(res: Resources, body: SyncRequest) -> str:
@@ -81,14 +71,15 @@ async def run_sync(
     """
     received = time.monotonic()
     digest_hex = await _derive_in_slot(res, body)
-    params = {
-        "api_key_id": caller.id,
-        "input_hmac": work.input_hmac(body.text, body.salt, body.iterations, None),
-        "salt": body.salt,
-        "iterations": body.iterations,
-        "digest_hex": digest_hex,
-        "elapsed_s": time.monotonic() - received,
-    }
-    async with res.pool.connection() as conn:
-        cursor = await conn.execute(_INSERT_RESULT, params)
-        return SyncResult.model_validate(await cursor.fetchone())
+    input_hmac = work.input_hmac(body.text, body.salt, body.iterations, None)
+    async with connect(res.engine) as conn:
+        row = await requests.AsyncQuerier(conn).insert_sync_result(
+            api_key_id=caller.id,
+            input_hmac=memoryview(input_hmac),
+            salt=body.salt,
+            iterations=body.iterations,
+            digest_hex=digest_hex,
+            # The row's created_at is the time the request arrived, on the database clock.
+            elapsed=timedelta(seconds=time.monotonic() - received),
+        )
+    return SyncResult.model_validate(row, from_attributes=True)

@@ -31,16 +31,21 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pyright
-      # Go builds the two schema tools at pinned versions and checks them
-      # against the public Go checksum database.
+      # Go builds sqlc and the two schema tools at pinned versions and checks
+      # them against the public Go checksum database.
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27"
           cache: false
-      - name: Install dbmate and pg-schema-diff
+      - name: Install sqlc, dbmate, and pg-schema-diff
         run: |
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
           go install github.com/amacneil/dbmate/v2@v2.39.0
           go install github.com/stripe/pg-schema-diff/cmd/pg-schema-diff@v1.0.10
+      # Compiles every query against the declared schema, generates the query
+      # code again, and fails when it differs from what's committed.
+      - name: Check that the generated query code is current
+        run: sqlc diff
       - name: Check that the migrations match the declared schema
         run: scripts/schema.sh check
       - name: Apply the migrations

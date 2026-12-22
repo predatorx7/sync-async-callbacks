@@ -4,8 +4,10 @@ from fastapi import APIRouter
 from redis.exceptions import RedisError
 
 from callbacks.api.problems import ProblemError, problem_responses
-from callbacks.api.resources import Res, fetch_one
+from callbacks.api.resources import Res
 from callbacks.api.schemas import Health
+from callbacks.core.db import connect
+from callbacks.queries import health
 
 router = APIRouter(tags=["Health"])
 
@@ -24,7 +26,8 @@ async def healthz() -> Health:
 )
 async def readyz(res: Res) -> Health:
     """Answers `200` when both Postgres and Redis respond, and `503` otherwise."""
-    await fetch_one(res.pool, "select 1 as ok", {})  # A failure becomes a 503 problem.
+    async with connect(res.engine) as conn:
+        await health.AsyncQuerier(conn).ping()  # A failure becomes a 503 problem.
     try:
         await res.redis.ping()  # pyright: ignore[reportUnknownMemberType]
     except RedisError:

@@ -6,51 +6,20 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Response
 
 from callbacks.api.admission import admit
+from callbacks.api.auth import ApiKey
 from callbacks.api.deps import Caller, json_body
 from callbacks.api.openapi import json_request_body
 from callbacks.api.problems import FieldError, ProblemError, problem_responses
-from callbacks.api.resources import Res, Row, fetch_one
+from callbacks.api.resources import Res, Resources
 from callbacks.api.schemas import Accepted, AsyncRequest
 from callbacks.core import work
 from callbacks.core.config import get_settings
+from callbacks.core.db import connect
 from callbacks.core.telemetry import current_traceparent
 from callbacks.core.url_guard import CallbackUrlError, ParsedCallbackUrl, parse_callback_url
+from callbacks.queries import requests
 
 router = APIRouter(tags=["Work"])
-
-# The conflict target is the partial unique index on (api_key_id, idempotency_key).
-# A key that another request inserted a moment ago inserts nothing, and that
-# request's row is read instead.
-_INSERT_JOB = """
-insert into requests
-  (api_key_id, mode, status, input_hmac, text, salt, iterations,
-   callback_url, callback_host, idempotency_key, traceparent)
-values
-  (%(api_key_id)s, 'async', 'queued', %(input_hmac)s, %(text)s, %(salt)s, %(iterations)s,
-   %(callback_url)s, %(callback_host)s, %(idempotency_key)s, %(traceparent)s)
-on conflict (api_key_id, idempotency_key) where idempotency_key is not null do nothing
-returning id, mode, status, created_at
-"""
-
-# The "cdc" job transport: the same statement also writes the outbox row that
-# Debezium publishes to Kafka. One statement is atomic, so a job is never
-# stored without being announced, or announced without being stored.
-_INSERT_JOB_WITH_OUTBOX = (
-    "with job as ("  # noqa: S608 (both parts are constants)
-    + _INSERT_JOB
-    + """),
-announced as (
-  insert into outbox (request_id) select id from job
-)
-select id, mode, status, created_at from job
-"""
-)
-
-_SELECT_BY_IDEMPOTENCY_KEY = """
-select id, mode, status, created_at, input_hmac
-from requests
-where api_key_id = %(api_key_id)s and idempotency_key = %(idempotency_key)s
-"""
 
 
 def _parse_url(callback_url: str) -> ParsedCallbackUrl:
@@ -66,13 +35,15 @@ def _parse_url(callback_url: str) -> ParsedCallbackUrl:
         ) from None
 
 
-def _replay(row: Row | None, input_hmac: bytes, response: Response) -> Accepted:
+def _replay(
+    row: requests.GetRequestByIdempotencyKeyRow | None, input_hmac: bytes, response: Response
+) -> Accepted:
     """Answers a repeated ``Idempotency-Key`` with the request that first used it.
 
     Raises:
         ProblemError: The key was first sent with a different input (422).
     """
-    if row is None or not hmac.compare_digest(bytes(row["input_hmac"]), input_hmac):
+    if row is None or not hmac.compare_digest(bytes(row.input_hmac), input_hmac):
         raise ProblemError(
             422,
             "idempotency-key-reused",
@@ -80,8 +51,19 @@ def _replay(row: Row | None, input_hmac: bytes, response: Response) -> Accepted:
             "This Idempotency-Key was first sent with a different body. "
             "Use a new key for new work.",
         )
-    response.headers["Location"] = f"/requests/{row['id']}"
-    return Accepted.model_validate(row)
+    response.headers["Location"] = f"/requests/{row.id}"
+    return Accepted.model_validate(row, from_attributes=True)
+
+
+async def _find_by_idempotency_key(
+    res: Resources, caller: ApiKey, idempotency_key: str | None
+) -> requests.GetRequestByIdempotencyKeyRow | None:
+    if idempotency_key is None:
+        return None
+    async with connect(res.engine) as conn:
+        return await requests.AsyncQuerier(conn).get_request_by_idempotency_key(
+            api_key_id=caller.id, idempotency_key=idempotency_key
+        )
 
 
 @router.post(
@@ -129,30 +111,32 @@ async def run_async(
     """
     url = _parse_url(body.callback_url)
     input_hmac = work.input_hmac(body.text, body.salt, body.iterations, url.url)
-    params = {
-        "api_key_id": caller.id,
-        "input_hmac": input_hmac,
-        "text": body.text,
-        "salt": body.salt,
-        "iterations": body.iterations,
-        "callback_url": url.url,
-        "callback_host": url.host,
-        "idempotency_key": idempotency_key,
-        # The workers continue this request's trace from the saved context.
-        "traceparent": current_traceparent(),
-    }
     # A retry of a request that was already accepted adds no work, so it gets
     # its answer before admission. A busy queue must not turn it into a 429.
-    if idempotency_key is not None:
-        existing = await fetch_one(res.pool, _SELECT_BY_IDEMPOTENCY_KEY, params)
-        if existing is not None:
-            return _replay(existing, input_hmac, response)
+    existing = await _find_by_idempotency_key(res, caller, idempotency_key)
+    if existing is not None:
+        return _replay(existing, input_hmac, response)
     await admit(res, caller)
 
-    cdc = get_settings().job_transport == "cdc"
-    row = await fetch_one(res.pool, _INSERT_JOB_WITH_OUTBOX if cdc else _INSERT_JOB, params)
+    async with connect(res.engine) as conn:
+        querier = requests.AsyncQuerier(conn)
+        cdc = get_settings().job_transport == "cdc"
+        insert = querier.insert_job_with_outbox if cdc else querier.insert_job
+        row = await insert(
+            api_key_id=caller.id,
+            input_hmac=memoryview(input_hmac),
+            text=body.text,
+            salt=body.salt,
+            iterations=body.iterations,
+            callback_url=url.url,
+            callback_host=url.host,
+            idempotency_key=idempotency_key,
+            # The workers continue this request's trace from the saved context.
+            traceparent=current_traceparent(),
+        )
     if row is None:
-        existing = await fetch_one(res.pool, _SELECT_BY_IDEMPOTENCY_KEY, params)
+        # Another request inserted the same key a moment ago.
+        existing = await _find_by_idempotency_key(res, caller, idempotency_key)
         return _replay(existing, input_hmac, response)
-    response.headers["Location"] = f"/requests/{row['id']}"
-    return Accepted.model_validate(row)
+    response.headers["Location"] = f"/requests/{row.id}"
+    return Accepted.model_validate(row, from_attributes=True)

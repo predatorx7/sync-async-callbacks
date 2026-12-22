@@ -366,7 +366,7 @@ What the spans and logs carry:
 
 - The API traces every request except `/healthz` and `/readyz`. Both workers record only spans that continue a request's trace, so their polling queries stay out of traces. A request stored while telemetry was off has no `traceparent` and gets no worker spans.
 - `job.run` has the attribute `request.id`. `callback.attempt` has `request.id`, `attempt.number`, `callback.outcome`, and `error.kind`.
-- Postgres calls appear as child spans. They carry the SQL text with placeholders, never the parameter values.
+- Postgres calls appear as child spans, each named after its query in `service/db/queries/` (for example `insert_job`). They carry the SQL text with placeholders, never the parameter values or the database address.
 - JSON log lines carry `trace_id` while a span is active.
 
 The service exports five metrics, all with low-cardinality attributes:

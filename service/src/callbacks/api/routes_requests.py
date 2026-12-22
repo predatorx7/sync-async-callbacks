@@ -9,7 +9,7 @@ from fastapi import APIRouter, Header, Query, Request, Response
 
 from callbacks.api.deps import Caller
 from callbacks.api.problems import ProblemError, problem_responses
-from callbacks.api.resources import Res, Row, fetch_all, fetch_one
+from callbacks.api.resources import Res
 from callbacks.api.schemas import (
     Delivery,
     DeliveryStatus,
@@ -20,49 +20,10 @@ from callbacks.api.schemas import (
     RequestSummary,
     Status,
 )
+from callbacks.core.db import connect
+from callbacks.queries import models, requests
 
 router = APIRouter(tags=["Requests"])
-
-_REQUEST_COLUMNS = """
-  r.id, r.mode, r.status, r.salt, r.iterations, r.callback_url, r.idempotency_key,
-  r.digest_hex, r.error, r.attempts, r.created_at, r.started_at, r.finished_at
-"""
-
-# Keyset pagination on the primary key. The IDs are UUIDv7, so ordering by
-# ID is ordering by creation time, and the index on (api_key_id, id desc) serves it.
-_LIST_REQUESTS = (
-    "select"
-    + _REQUEST_COLUMNS
-    + """
-from requests r
-where r.api_key_id = %(api_key_id)s
-  and (%(mode)s::request_mode is null or r.mode = %(mode)s::request_mode)
-  and (%(status)s::request_status is null or r.status = %(status)s::request_status)
-  and (%(cursor)s::uuid is null or r.id < %(cursor)s::uuid)
-order by r.id desc
-limit %(limit)s
-"""
-)
-
-_SELECT_REQUEST = (
-    "select"
-    + _REQUEST_COLUMNS
-    + """,
-  d.status as delivery_status, d.attempt_count, d.next_attempt_at, d.delivered_at, d.last_error
-from requests r
-left join deliveries d on d.request_id = r.id
-where r.id = %(id)s and r.api_key_id = %(api_key_id)s
-"""
-)
-
-_SELECT_ATTEMPTS = """
-select attempt_no, started_at, duration_ms, http_status, outcome, error_kind
-from delivery_attempts
-where request_id = %(id)s
-order by id
-"""
-
-_REDELIVER = "select redeliver(%(id)s, %(api_key_id)s) as queued"
 
 
 @router.get(
@@ -102,15 +63,16 @@ async def list_requests(
 
     To get the next page, follow the URL in the `Link` header.
     """
-    params = {
-        "api_key_id": caller.id,
-        "mode": mode,
-        "status": status,
-        "cursor": cursor,
-        "limit": limit + 1,  # One extra row tells whether another page exists.
-    }
-    rows = await fetch_all(res.pool, _LIST_REQUESTS, params)
-    items = [RequestSummary.model_validate(row) for row in rows[:limit]]
+    async with connect(res.engine) as conn:
+        found = requests.AsyncQuerier(conn).list_requests(
+            api_key_id=caller.id,
+            mode=models.RequestMode(mode) if mode else None,
+            status=models.RequestStatus(status) if status else None,
+            cursor=cursor,
+            page_size=limit + 1,  # One extra row tells whether another page exists.
+        )
+        rows = [row async for row in found]
+    items = [RequestSummary.model_validate(row, from_attributes=True) for row in rows[:limit]]
     if len(rows) > limit:
         next_url = request.url.include_query_params(cursor=str(items[-1].id))
         response.headers["Link"] = f'<{next_url.path}?{next_url.query}>; rel="next"'
@@ -126,14 +88,17 @@ def _cache_control(detail: RequestDetail) -> str:
     return "private, max-age=3600" if settled else "private, no-cache"
 
 
-def _next_attempt_at(row: Row) -> datetime | None:
+def _next_attempt_at(row: requests.GetRequestRow) -> datetime | None:
     """Returns when the next attempt is due, or None when no attempt is waiting.
 
     The column keeps its last value after a callback is delivered or dead,
     and that past time would read as an attempt still to come.
     """
-    waiting = row["delivery_status"] in (DeliveryStatus.PENDING, DeliveryStatus.RETRY_SCHEDULED)
-    return row["next_attempt_at"] if waiting else None
+    waiting = row.delivery_status in (
+        models.DeliveryStatus.PENDING,
+        models.DeliveryStatus.RETRY_SCHEDULED,
+    )
+    return row.next_attempt_at if waiting else None
 
 
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:
@@ -182,8 +147,8 @@ async def get_request(
     The response never includes `text`. To poll cheaply, send the last
     `ETag` in `If-None-Match`. The server answers `304` until something changes.
     """
-    params = {"id": request_id, "api_key_id": caller.id}
-    row = await fetch_one(res.pool, _SELECT_REQUEST, params)
+    async with connect(res.engine) as conn:
+        row = await requests.AsyncQuerier(conn).get_request(id=request_id, api_key_id=caller.id)
     if row is None:
         raise ProblemError(
             404,
@@ -191,16 +156,21 @@ async def get_request(
             "Request not found",
             f"No request with the ID {request_id} belongs to this API key.",
         )
-    detail = RequestDetail.model_validate(row)
-    if row["delivery_status"] is not None:
-        attempts = await fetch_all(res.pool, _SELECT_ATTEMPTS, params)
+    detail = RequestDetail.model_validate(row, from_attributes=True)
+    if row.delivery_status is not None:
+        async with connect(res.engine) as conn:
+            found = requests.AsyncQuerier(conn).list_delivery_attempts(request_id=request_id)
+            attempts = [attempt async for attempt in found]
         detail.delivery = Delivery.model_validate(
             {
-                **row,
-                "status": row["delivery_status"],
+                "status": row.delivery_status,
+                "attempt_count": row.attempt_count,
                 "next_attempt_at": _next_attempt_at(row),
+                "delivered_at": row.delivered_at,
+                "last_error": row.last_error,
                 "attempts": attempts,
-            }
+            },
+            from_attributes=True,
         )
 
     body = detail.model_dump_json(exclude_none=True).encode()
@@ -225,8 +195,11 @@ async def redeliver(request_id: UUID, res: Res, caller: Caller) -> Redelivery:
     schedule starts over, and attempt numbers continue from the last one.
     A callback in any other state gets a `409` answer.
     """
-    row = await fetch_one(res.pool, _REDELIVER, {"id": request_id, "api_key_id": caller.id})
-    if row is None or not row["queued"]:
+    async with connect(res.engine) as conn:
+        queued = await requests.AsyncQuerier(conn).redeliver(
+            request_id=request_id, api_key_id=caller.id
+        )
+    if not queued:
         raise ProblemError(
             409,
             "not-redeliverable",

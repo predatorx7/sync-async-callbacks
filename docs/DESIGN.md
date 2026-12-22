@@ -251,15 +251,46 @@ The Redis client uses a blocking connection pool (64 connections) with a 0.25 s 
 
 **Context.** The interesting logic is the queue: leases, `SKIP LOCKED`, atomic state changes, and per-host caps.
 
-**Decision.** The API and workers use psycopg with hand-written SQL. [`ddl.sql`](../service/db/ddl.sql) is the declared schema, and queue transitions are SQL functions. dbmate applies timestamped migrations, pg-schema-diff writes each new migration from an edit to the declared schema, and CI fails when the two disagree. Generated query code (sqlc) was tried and left out: its Python plugin only targets SQLAlchemy connections, which would replace the psycopg pool and its error handling on the hot path.
+**Decision.** Every statement is hand-written SQL in [`service/db/queries/`](../service/db/queries), and the Python code holds none. [sqlc](https://sqlc.dev/) checks each query against the declared schema and generates a typed method for it, which runs on a SQLAlchemy async engine with the psycopg driver. SQLAlchemy is only the connection pool and the way to send a statement: there are no ORM models and no query builder. [`ddl.sql`](../service/db/ddl.sql) is the declared schema, and queue transitions are SQL functions. dbmate applies timestamped migrations, pg-schema-diff writes each new migration from an edit to the declared schema, and CI fails when the migrations or the generated code are stale.
 
 **Why.**
 
 - An ORM hides the statements that matter most for correctness and performance here: `FOR UPDATE SKIP LOCKED`, partial indexes, and conditional updates.
 - A function runs in one round trip and one transaction, so a worker can't leave a half-done transition.
 - You can read and test the queue in `psql` without running Python.
+- A query that names a missing column, or passes a value of the wrong type, fails when the code is generated and not at run time. The type checker then checks every caller: parameters by name and type, and each column of a result, including whether it can be null.
+- The SQL lives in `.sql` files that tools can format and check, and a schema change shows which queries it breaks.
 
-**Trade-offs and alternatives.** Callers of the functions aren't type-checked against the SQL by a compiler. [sqlc](https://github.com/sqlc-dev/sqlc-gen-python) typed every query in a trial, including the set-returning functions, but its generated Python runs only on SQLAlchemy connections. Adopting it means replacing the psycopg pool, every psycopg error handler, and the retry helper, so it's left out. pg-schema-diff doesn't compare publications, so a change to `outbox_pub` needs a hand-written migration.
+**How it runs.**
+
+- The engine is in autocommit mode with a bounded pool (`DB_POOL_MAX`, no overflow). A statement is one round trip, and no code opens a transaction. A caller waits at most `DB_POOL_WAIT_S` for a connection and then gets a `503`.
+- The generated code reads a query that returns many rows with SQLAlchemy's `stream`, which uses a server-side cursor. Postgres allows one only inside a transaction, so a claim of a batch of jobs would cost five round trips (begin, declare, fetch, close, commit) where it needs one. Measured on this machine, that's 1.33 ms for a claim against 0.49 ms. [`core/db.py`](../service/src/callbacks/core/db.py) hands out a connection whose `stream` runs the statement once and returns the fetched rows. Every such query returns a bounded number of rows.
+- Each new connection registers the three enum types with psycopg, so an enum column arrives as the generated enum class that its type says.
+- SQLAlchemy wraps driver errors in its own classes. `core/db.py` names the two groups that the code handles (any database error; the database is busy or unreachable), and tests make the real errors happen: an unreachable database and an exhausted pool.
+
+**Trade-offs and alternatives.**
+
+- SQLAlchemy costs CPU on every statement. A statement that takes about 60 µs of client CPU with psycopg alone takes about 150 µs through the engine (a loop of 4,000 lookups by key hash on this machine). The table shows what that does under load. Engine options (`skip_autocommit_rollback`, no reset when a connection returns) don't change it, and the cost is in SQLAlchemy's own path for running a statement and building its result.
+- The Python plugin of sqlc (1.3.0) has no type overrides. A `bytea` parameter is typed `memoryview`, so callers wrap their bytes, and a `jsonb` value is typed `Any`. A column that's null only in other states of a row (the text of a claimed job, the callback URL of a delivery) is typed as optional, and the workers check it where they use it.
+- The generated package is excluded from ruff, and pyright doesn't report on it (unused imports), but still checks its callers against it.
+- Generated code is one more thing to keep current: `make sqlc` after a change to a query or the schema.
+- psycopg with SQL strings in the Python code was the first version. It was the fastest per statement, but nothing checked a statement or its callers before it ran.
+- pg-schema-diff doesn't compare publications, so a change to `outbox_pub` needs a hand-written migration.
+
+**Measured before and after.** Same machine (12 cores, the whole stack and the load generator on it), same commands (`make load`, `make load-spike`). Each cell is the range over the runs on a quiet machine: two or three before, four or five after. Runs that another process on the machine disturbed are left out.
+
+| Measure | psycopg, SQL strings in Python | sqlc on a SQLAlchemy engine |
+| --- | --- | --- |
+| Steady, 300/s: sync latency p50, p99 | 31 ms, 46 to 102 ms | 32 to 34 ms, 49 to 91 ms |
+| Steady, 300/s: time to callback p50, p99 | 0.10 to 0.11 s, 0.20 to 0.38 s | 0.10 to 0.15 s, 0.20 to 0.38 s |
+| Spike: sync requests accepted, of 27,358 | 13,805 to 14,320 | 13,446 to 13,989 |
+| Spike: sync latency p99 of accepted requests | 279 to 298 ms | 295 to 366 ms |
+| Spike: async requests accepted, of 27,358 | 26,152 to 26,386 | 25,694 to 26,184 |
+| Spike: time to callback p99 | 42.6 to 46.1 s | 44.0 to 46.8 s |
+| Spike: `POST /async` latency p95 | 26 to 36 ms | 56 to 249 ms |
+| Errors, callbacks never received, duplicates | 0 | 0 |
+
+The steady load and the time the queue takes to drain are the same within the noise between runs. The spike shows the CPU cost: at 800 requests per second the API's one event loop already runs at about 93% of a core, so about 100 µs more per statement gives `POST /async` a longer tail and lets about 2% fewer sync requests in. Both stay far below any timeout, and nothing is lost. More API processes remove that ceiling (see "Raising the request rate" in the README).
 
 ### Open-model load testing
 
@@ -292,7 +323,7 @@ The Redis client uses a blocking connection pool (64 connections) with a 0.25 s 
 - **Opt-in.** With no endpoint, the code uses the no-op tracer and instruments of OpenTelemetry. No process starts a thread or opens a connection, so the one-command local start has no collector to run and the request path pays almost nothing. When it's on, the span queue is bounded and drops spans when it's full, so a missing collector can't block a request.
 - **OTLP over HTTP.** OTLP is the standard export protocol, so you can point the service at any collector. The HTTP exporter needs no gRPC package, and one port (4318) takes both traces and metrics.
 - **No high-cardinality attributes on metrics.** Every distinct attribute value is a new time series. Request ids, caller ids, and host names would grow the series without bound. Metric attributes are `reason`, `mode`, `outcome`, and `error_kind`. The per-request detail lives in traces and logs, joined by `trace_id`. The service also turns on the stable HTTP conventions, which leave the host name out of metric attributes.
-- **No IPs or inputs in span attributes.** The rules for logs and `error_kind` apply to traces too. `callback.attempt` doesn't record exceptions, because their text can hold a resolved address. Postgres spans carry the SQL text with placeholders and never the parameter values. No span carries `text`, the callback URL, or a secret.
+- **No IPs or inputs in span attributes.** The rules for logs and `error_kind` apply to traces too. `callback.attempt` doesn't record exceptions, because their text can hold a resolved address. Postgres spans carry the name of the query and its SQL text with placeholders, and never the parameter values, the database address, or the text of a database error (which can quote the values). No span carries `text`, the callback URL, or a secret.
 - **Workers don't start traces.** Their polling queries have no parent request, and they would bury the traces of real requests. A worker records only spans that continue a request's trace.
 
 **Trade-offs and alternatives.** When telemetry is on, the API keeps every trace, and there is no sampling setting. A request stored while telemetry was off has no trace in the workers. Debezium and Kafka aren't instrumented, so a trace shows the time between the API span and `job.run` as a gap. Vendor agents would add more detail and more dependencies. Logs and the `delivery_attempts` table still work with telemetry off.

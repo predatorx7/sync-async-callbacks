@@ -20,11 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-import psycopg
 from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
-from psycopg_pool import PoolTimeout
 
 from callbacks.core.config import Settings
+from callbacks.core.db import DatabaseError
 from callbacks.core.logging import get_logger
 from callbacks.workers.runtime import sleep_until_stop
 
@@ -219,7 +218,7 @@ class JobConsumer:
             try:
                 task = await self._worker.claim_by_id(request_id)
                 break
-            except (psycopg.Error, PoolTimeout) as exc:
+            except DatabaseError as exc:
                 log.warning("claim_failed", request_id=str(request_id), error=type(exc).__name__)
                 await sleep_until_stop(stop, ERROR_SLEEP_S)
                 if stop.is_set():
@@ -273,7 +272,7 @@ async def run_fallback(worker: "ComputeWorker", settings: Settings, stop: asynci
     while not stop.is_set():
         try:
             claimed = await worker.step(settings.cdc_fallback_after_s)
-        except (psycopg.Error, PoolTimeout) as exc:
+        except DatabaseError as exc:
             log.warning("claim_failed", error=type(exc).__name__)
             claimed = 0
         if claimed:

@@ -14,12 +14,12 @@ from typing import Any, LiteralString
 import psycopg
 import pytest
 from aiohttp import web
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg.rows import DictRow, dict_row
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from callbacks.core import work
 from callbacks.core.config import Settings, get_settings
-from callbacks.core.db import create_pool
+from callbacks.core.db import create_engine
 from callbacks.core.signing import verify
 from callbacks.workers.compute import ComputeWorker
 from callbacks.workers.delivery import DeliveryWorker, create_session
@@ -27,6 +27,10 @@ from callbacks.workers.delivery import DeliveryWorker, create_session
 WEBHOOK_SECRET = "whsec_ZGVsaXZlcnktZmxvdy10ZXN0"  # noqa: S105 - a test value
 KNOWN_DIGEST = "3d2e0ebf91ec913770ac9ef3e588ea7f9d96cc14c791d234aececae9ede50742"
 STALL_S = 1.0
+
+# The tests set up and inspect rows with their own SQL on a plain psycopg
+# connection. The workers under test run the generated queries on the engine.
+type Db = psycopg.AsyncConnection[DictRow]
 
 
 class Receiver:
@@ -56,18 +60,22 @@ class Receiver:
 
 
 @pytest.fixture
-async def pool() -> AsyncIterator[AsyncConnectionPool]:
+async def db() -> AsyncIterator[Db]:
     try:
-        probe = await psycopg.AsyncConnection.connect(
-            get_settings().database_url, connect_timeout=2
+        conn = await psycopg.AsyncConnection.connect(
+            get_settings().database_url, connect_timeout=2, autocommit=True, row_factory=dict_row
         )
     except psycopg.OperationalError:
         pytest.skip("Postgres is unreachable")
-    await probe.close()
-    pool = create_pool(max_size=4)
-    await pool.open()
-    yield pool
-    await pool.close()
+    yield conn
+    await conn.close()
+
+
+@pytest.fixture
+async def engine(db: Db) -> AsyncIterator[AsyncEngine]:
+    engine = create_engine(max_size=4)
+    yield engine
+    await engine.dispose()
 
 
 @pytest.fixture
@@ -95,11 +103,11 @@ def settings(receiver: Receiver) -> Settings:
 
 
 @pytest.fixture
-async def api_key_id(pool: AsyncConnectionPool) -> AsyncIterator[uuid.UUID]:
+async def api_key_id(db: Db) -> AsyncIterator[uuid.UUID]:
     """Creates a caller with a unique name, and removes it and its rows afterwards."""
     name = f"delivery-flow-test-{uuid.uuid4().hex}"
     row = await fetch_one(
-        pool,
+        db,
         "insert into api_keys (name, key_hash, webhook_secret)"
         " values (%s, sha256(%s::bytea), %s) returning id",
         name,
@@ -108,46 +116,40 @@ async def api_key_id(pool: AsyncConnectionPool) -> AsyncIterator[uuid.UUID]:
     )
     key_id: uuid.UUID = row["id"]
     yield key_id
-    async with pool.connection() as conn:
-        await conn.execute(
-            "delete from delivery_attempts where request_id in"
-            " (select id from requests where api_key_id = %s)",
-            (key_id,),
-        )
-        await conn.execute("delete from deliveries where api_key_id = %s", (key_id,))
-        await conn.execute("delete from requests where api_key_id = %s", (key_id,))
-        await conn.execute("delete from api_keys where id = %s", (key_id,))
+    await db.execute(
+        "delete from delivery_attempts where request_id in"
+        " (select id from requests where api_key_id = %s)",
+        (key_id,),
+    )
+    await db.execute("delete from deliveries where api_key_id = %s", (key_id,))
+    await db.execute("delete from requests where api_key_id = %s", (key_id,))
+    await db.execute("delete from api_keys where id = %s", (key_id,))
 
 
 @pytest.fixture
-async def compute(pool: AsyncConnectionPool, settings: Settings) -> AsyncIterator[ComputeWorker]:
+async def compute(engine: AsyncEngine, settings: Settings) -> AsyncIterator[ComputeWorker]:
     executor = work.create_executor()
-    yield ComputeWorker(pool, executor, settings, f"test-compute-{uuid.uuid4().hex}")
+    yield ComputeWorker(engine, executor, settings, f"test-compute-{uuid.uuid4().hex}")
     executor.shutdown()
 
 
 @pytest.fixture
-async def delivery(pool: AsyncConnectionPool, settings: Settings) -> AsyncIterator[DeliveryWorker]:
+async def delivery(engine: AsyncEngine, settings: Settings) -> AsyncIterator[DeliveryWorker]:
     session = create_session(settings)
-    yield DeliveryWorker(pool, session, settings, f"test-delivery-{uuid.uuid4().hex}")
+    yield DeliveryWorker(engine, session, settings, f"test-delivery-{uuid.uuid4().hex}")
     await session.close()
 
 
-async def fetch_one(
-    pool: AsyncConnectionPool, query: LiteralString, *params: Any
-) -> dict[str, Any]:
-    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(query, params)
-        row = await cur.fetchone()
+async def fetch_one(db: Db, query: LiteralString, *params: Any) -> dict[str, Any]:
+    cursor = await db.execute(query, params)
+    row = await cursor.fetchone()
     assert row is not None
     return row
 
 
-async def insert_job(
-    pool: AsyncConnectionPool, api_key_id: uuid.UUID, callback_url: str
-) -> uuid.UUID:
+async def insert_job(db: Db, api_key_id: uuid.UUID, callback_url: str) -> uuid.UUID:
     row = await fetch_one(
-        pool,
+        db,
         "insert into requests (api_key_id, mode, status, input_hmac, text, salt, iterations,"
         " callback_url, callback_host)"
         " values (%s, 'async', 'queued', %s, 'hello world', 'demo-salt', 100000, %s, 'localhost')"
@@ -159,21 +161,19 @@ async def insert_job(
     return row["id"]
 
 
-async def delivery_status(pool: AsyncConnectionPool, request_id: uuid.UUID) -> str | None:
-    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute("select status from deliveries where request_id = %s", (request_id,))
-        row = await cur.fetchone()
+async def delivery_status(db: Db, request_id: uuid.UUID) -> str | None:
+    cursor = await db.execute("select status from deliveries where request_id = %s", (request_id,))
+    row = await cursor.fetchone()
     return row["status"] if row else None
 
 
-async def attempts(pool: AsyncConnectionPool, request_id: uuid.UUID) -> list[tuple[Any, ...]]:
-    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(
-            "select attempt_no, outcome, http_status, error_kind from delivery_attempts"
-            " where request_id = %s order by attempt_no",
-            (request_id,),
-        )
-        return [tuple(row.values()) for row in await cur.fetchall()]
+async def attempts(db: Db, request_id: uuid.UUID) -> list[tuple[Any, ...]]:
+    cursor = await db.execute(
+        "select attempt_no, outcome, http_status, error_kind from delivery_attempts"
+        " where request_id = %s order by attempt_no",
+        (request_id,),
+    )
+    return [tuple(row.values()) for row in await cursor.fetchall()]
 
 
 async def step_until(
@@ -189,41 +189,39 @@ async def step_until(
     pytest.fail("The worker didn't reach the expected state")
 
 
-async def compute_job(
-    pool: AsyncConnectionPool, compute: ComputeWorker, request_id: uuid.UUID
-) -> None:
+async def compute_job(db: Db, compute: ComputeWorker, request_id: uuid.UUID) -> None:
     async def has_delivery() -> bool:
-        return await delivery_status(pool, request_id) is not None
+        return await delivery_status(db, request_id) is not None
 
     await step_until(compute, has_delivery)
 
 
 async def deliver_until(
-    pool: AsyncConnectionPool, delivery: DeliveryWorker, request_id: uuid.UUID, *statuses: str
+    db: Db, delivery: DeliveryWorker, request_id: uuid.UUID, *statuses: str
 ) -> str:
     async def reached() -> bool:
-        return await delivery_status(pool, request_id) in statuses
+        return await delivery_status(db, request_id) in statuses
 
     await step_until(delivery, reached)
-    status = await delivery_status(pool, request_id)
+    status = await delivery_status(db, request_id)
     assert status is not None
     return status
 
 
 async def test_callback_arrives_signed_with_the_right_digest(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
     delivery: DeliveryWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/ok")
-    await compute_job(pool, compute, request_id)
-    request = await fetch_one(pool, "select status, text from requests where id = %s", request_id)
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/ok")
+    await compute_job(db, compute, request_id)
+    request = await fetch_one(db, "select status, text from requests where id = %s", request_id)
     assert request == {"status": "succeeded", "text": None}
 
-    await deliver_until(pool, delivery, request_id, "delivered", "dead")
-    assert await attempts(pool, request_id) == [(1, "delivered", 200, None)]
+    await deliver_until(db, delivery, request_id, "delivered", "dead")
+    assert await attempts(db, request_id) == [(1, "delivered", 200, None)]
 
     [(_, headers, body)] = receiver.calls_for(request_id)
     assert verify(
@@ -242,20 +240,20 @@ async def test_callback_arrives_signed_with_the_right_digest(
 
 
 async def test_503_then_200_is_retried_and_delivered(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
     delivery: DeliveryWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/flaky")
-    await compute_job(pool, compute, request_id)
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/flaky")
+    await compute_job(db, compute, request_id)
 
-    first = await deliver_until(pool, delivery, request_id, "retry_scheduled", "delivered", "dead")
+    first = await deliver_until(db, delivery, request_id, "retry_scheduled", "delivered", "dead")
     assert first == "retry_scheduled"
-    last = await deliver_until(pool, delivery, request_id, "delivered", "dead")
+    last = await deliver_until(db, delivery, request_id, "delivered", "dead")
     assert last == "delivered"
-    assert await attempts(pool, request_id) == [
+    assert await attempts(db, request_id) == [
         (1, "retry", 503, "http_5xx"),
         (2, "delivered", 200, None),
     ]
@@ -273,22 +271,22 @@ async def test_503_then_200_is_retried_and_delivered(
 
 
 async def test_404_goes_straight_to_dead(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
     delivery: DeliveryWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/gone")
-    await compute_job(pool, compute, request_id)
-    status = await deliver_until(pool, delivery, request_id, "retry_scheduled", "delivered", "dead")
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/gone")
+    await compute_job(db, compute, request_id)
+    status = await deliver_until(db, delivery, request_id, "retry_scheduled", "delivered", "dead")
     assert status == "dead"
-    assert await attempts(pool, request_id) == [(1, "dead", 404, "http_4xx")]
+    assert await attempts(db, request_id) == [(1, "dead", 404, "http_4xx")]
     assert len(receiver.calls_for(request_id)) == 1
 
 
 async def test_private_address_is_blocked_and_nothing_is_sent(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
@@ -296,48 +294,46 @@ async def test_private_address_is_blocked_and_nothing_is_sent(
 ) -> None:
     # The same host as the receiver, but a port that isn't on the allowlist.
     # The URL passes the syntax check, so it's the resolver that refuses it.
-    request_id = await insert_job(pool, api_key_id, "https://localhost:8443/hook")
-    await compute_job(pool, compute, request_id)
-    status = await deliver_until(pool, delivery, request_id, "retry_scheduled", "delivered", "dead")
+    request_id = await insert_job(db, api_key_id, "https://localhost:8443/hook")
+    await compute_job(db, compute, request_id)
+    status = await deliver_until(db, delivery, request_id, "retry_scheduled", "delivered", "dead")
     assert status == "dead"
-    assert await attempts(pool, request_id) == [(1, "dead", None, "blocked_url")]
+    assert await attempts(db, request_id) == [(1, "dead", None, "blocked_url")]
     assert receiver.calls == []
 
 
 async def test_revoked_key_sends_nothing(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
     delivery: DeliveryWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/ok")
-    await compute_job(pool, compute, request_id)
-    async with pool.connection() as conn:
-        await conn.execute("update api_keys set revoked_at = now() where id = %s", (api_key_id,))
-    status = await deliver_until(pool, delivery, request_id, "retry_scheduled", "delivered", "dead")
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/ok")
+    await compute_job(db, compute, request_id)
+    await db.execute("update api_keys set revoked_at = now() where id = %s", (api_key_id,))
+    status = await deliver_until(db, delivery, request_id, "retry_scheduled", "delivered", "dead")
     assert status == "dead"
-    assert await attempts(pool, request_id) == [(1, "dead", None, "key_revoked")]
+    assert await attempts(db, request_id) == [(1, "dead", None, "key_revoked")]
     assert receiver.calls == []
 
 
 async def test_job_with_expired_lease_is_claimed_and_completed_again(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/ok")
-    async with pool.connection() as conn:
-        # The state a worker leaves behind when it dies in the middle of a job.
-        await conn.execute(
-            "update requests set status = 'running', attempts = 1, lease_owner = 'dead-worker',"
-            " started_at = now(), lease_expires_at = now() - interval '1 second' where id = %s",
-            (request_id,),
-        )
-    await compute_job(pool, compute, request_id)
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/ok")
+    # The state a worker leaves behind when it dies in the middle of a job.
+    await db.execute(
+        "update requests set status = 'running', attempts = 1, lease_owner = 'dead-worker',"
+        " started_at = now(), lease_expires_at = now() - interval '1 second' where id = %s",
+        (request_id,),
+    )
+    await compute_job(db, compute, request_id)
     request = await fetch_one(
-        pool,
+        db,
         "select status, digest_hex, attempts, lease_owner from requests where id = %s",
         request_id,
     )
@@ -350,66 +346,66 @@ async def test_job_with_expired_lease_is_claimed_and_completed_again(
 
 
 async def test_unexpected_send_error_is_recorded_as_a_retry(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
     delivery: DeliveryWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/ok")
-    await compute_job(pool, compute, request_id)
-    async with pool.connection() as conn:
-        # Not valid base64, so signing raises an error that no handler expects.
-        await conn.execute(
-            "update api_keys set webhook_secret = 'whsec_abc' where id = %s", (api_key_id,)
-        )
-    status = await deliver_until(pool, delivery, request_id, "retry_scheduled", "delivered", "dead")
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/ok")
+    await compute_job(db, compute, request_id)
+    # Not valid base64, so signing raises an error that no handler expects.
+    await db.execute(
+        "update api_keys set webhook_secret = 'whsec_abc' where id = %s", (api_key_id,)
+    )
+    status = await deliver_until(db, delivery, request_id, "retry_scheduled", "delivered", "dead")
     assert status == "retry_scheduled"
-    assert await attempts(pool, request_id) == [(1, "retry", None, "internal_error")]
+    assert await attempts(db, request_id) == [(1, "retry", None, "internal_error")]
     assert receiver.calls == []
 
 
 async def test_stalled_body_after_a_200_status_is_delivered(
-    pool: AsyncConnectionPool,
+    db: Db,
+    engine: AsyncEngine,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/stall")
-    await compute_job(pool, compute, request_id)
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/stall")
+    await compute_job(db, compute, request_id)
     settings = Settings(
         env="dev",
         callback_allow_private=f"localhost:{receiver.port}",
         callback_total_timeout_s=STALL_S / 4,
     )
     async with create_session(settings) as session:
-        impatient = DeliveryWorker(pool, session, settings, f"test-delivery-{uuid.uuid4().hex}")
-        status = await deliver_until(pool, impatient, request_id, "retry_scheduled", "delivered")
+        impatient = DeliveryWorker(engine, session, settings, f"test-delivery-{uuid.uuid4().hex}")
+        status = await deliver_until(db, impatient, request_id, "retry_scheduled", "delivered")
     assert status == "delivered"
-    assert await attempts(pool, request_id) == [(1, "delivered", 200, None)]
+    assert await attempts(db, request_id) == [(1, "delivered", 200, None)]
 
 
 async def test_redelivery_continues_the_attempt_numbers(
-    pool: AsyncConnectionPool,
+    db: Db,
     receiver: Receiver,
     api_key_id: uuid.UUID,
     compute: ComputeWorker,
     delivery: DeliveryWorker,
 ) -> None:
-    request_id = await insert_job(pool, api_key_id, f"http://localhost:{receiver.port}/gone")
-    await compute_job(pool, compute, request_id)
-    assert await deliver_until(pool, delivery, request_id, "delivered", "dead") == "dead"
+    request_id = await insert_job(db, api_key_id, f"http://localhost:{receiver.port}/gone")
+    await compute_job(db, compute, request_id)
+    assert await deliver_until(db, delivery, request_id, "delivered", "dead") == "dead"
 
-    queued = await fetch_one(pool, "select redeliver(%s, %s) as queued", request_id, api_key_id)
+    queued = await fetch_one(db, "select redeliver(%s, %s) as queued", request_id, api_key_id)
     assert queued["queued"]
-    assert await deliver_until(pool, delivery, request_id, "delivered", "dead") == "delivered"
-    assert await attempts(pool, request_id) == [
+    assert await deliver_until(db, delivery, request_id, "delivered", "dead") == "delivered"
+    assert await attempts(db, request_id) == [
         (1, "dead", 404, "http_4xx"),
         (2, "delivered", 200, None),
     ]
 
 
-async def test_host_at_its_cap_does_not_hide_other_hosts(pool: AsyncConnectionPool) -> None:
+async def test_host_at_its_cap_does_not_hide_other_hosts(db: Db) -> None:
     """Host A is at the cap and has a long, old backlog. Host B's newer callbacks still go out.
 
     Everything happens in one transaction that's rolled back, so the claim
@@ -420,8 +416,8 @@ async def test_host_at_its_cap_does_not_hide_other_hosts(pool: AsyncConnectionPo
     tag = uuid.uuid4().hex
     host_a, host_b = f"a-{tag}.test", f"b-{tag}.test"
 
-    async def add(conn: psycopg.AsyncConnection[Any], host: str, status: str, age: str) -> None:
-        await conn.execute(
+    async def add(host: str, status: str, age: str) -> None:
+        await db.execute(
             "with key as (select id from api_keys where name = %(tag)s), request as ("
             "  insert into requests (api_key_id, mode, status, input_hmac, salt, iterations,"
             "    callback_url, callback_host)"
@@ -437,21 +433,21 @@ async def test_host_at_its_cap_does_not_hide_other_hosts(pool: AsyncConnectionPo
             {"tag": tag, "host": host, "status": status, "age": age},
         )
 
-    async with pool.connection() as conn, conn.transaction(force_rollback=True):
-        await conn.execute(
+    async with db.transaction(force_rollback=True):
+        await db.execute(
             "insert into api_keys (name, key_hash, webhook_secret)"
             " values (%s, sha256(%s::bytea), %s)",
             (tag, tag, WEBHOOK_SECRET),
         )
         for _ in range(host_cap):
-            await add(conn, host_a, "in_flight", "30 years")
+            await add(host_a, "in_flight", "30 years")
         for _ in range(limit * 4 + 1):  # More than one claim looks at.
-            await add(conn, host_a, "pending", "30 years")
+            await add(host_a, "pending", "30 years")
         for _ in range(limit):
-            await add(conn, host_b, "pending", "29 years")
-        cursor = await conn.execute(
+            await add(host_b, "pending", "29 years")
+        cursor = await db.execute(
             "select callback_host from claim_deliveries('test-owner', %s, interval '1 minute', %s)",
             (limit, host_cap),
         )
-        claimed = [row["callback_host"] for row in await cursor.fetchall()]  # pyright: ignore
+        claimed = [row["callback_host"] for row in await cursor.fetchall()]
     assert claimed == [host_b] * limit

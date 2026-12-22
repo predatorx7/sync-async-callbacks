@@ -9,18 +9,16 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import aiohttp
-import psycopg
 from opentelemetry.trace import SpanKind, StatusCode
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from callbacks.core.backoff import decide_retry, parse_retry_after
 from callbacks.core.config import Settings, check_startup_settings, get_settings
-from callbacks.core.db import create_pool
+from callbacks.core.db import DatabaseError, connect, create_engine
 from callbacks.core.logging import configure_logging, get_logger
 from callbacks.core.signing import sign
 from callbacks.core.telemetry import (
@@ -36,7 +34,9 @@ from callbacks.core.url_guard import (
     GuardedResolver,
     parse_callback_url,
 )
+from callbacks.queries import deliveries
 from callbacks.workers.runtime import (
+    required,
     retry_write,
     sleep_until_stop,
     stop_on_signals,
@@ -98,17 +98,17 @@ def classify_error(exc: Exception) -> tuple[str, bool]:
     return "connect_error", True
 
 
-def callback_body(request: dict[str, Any]) -> bytes:
+def callback_body(request: deliveries.GetCallbackRequestRow) -> bytes:
     """Returns the callback body: compact JSON, the exact bytes that are signed."""
-    succeeded = request["status"] == "succeeded"
-    result = {"digest_hex": request["digest_hex"], "iterations": request["iterations"]}
+    succeeded = request.status == "succeeded"
+    result = {"digest_hex": request.digest_hex, "iterations": request.iterations}
     payload = {
-        "id": str(request["id"]),
-        "status": request["status"],
+        "id": str(request.id),
+        "status": request.status,
         "result": result if succeeded else None,
-        "error": None if succeeded else request["error"],
-        "created_at": _timestamp(request["created_at"]),
-        "finished_at": _timestamp(request["finished_at"]),
+        "error": None if succeeded else request.error,
+        "created_at": _timestamp(request.created_at),
+        "finished_at": _timestamp(required(request.finished_at, "finish time")),
     }
     return json.dumps(payload, separators=(",", ":")).encode()
 
@@ -138,12 +138,12 @@ class DeliveryWorker:
 
     def __init__(
         self,
-        pool: AsyncConnectionPool,
+        engine: AsyncEngine,
         session: aiohttp.ClientSession,
         settings: Settings,
         owner: str,
     ) -> None:
-        self._pool = pool
+        self._engine = engine
         self._session = session
         self._settings = settings
         self._owner = owner
@@ -159,23 +159,19 @@ class DeliveryWorker:
         free = settings.delivery_concurrency - len(self._in_flight)
         if free <= 0:
             return 0
-        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                "select request_id, attempt_count, attempts_before_redelivery, first_attempt_at"
-                " from claim_deliveries(%s, %s, make_interval(secs => %s), %s)",
-                (
-                    self._owner,
-                    min(free, settings.delivery_batch),
-                    settings.delivery_lease_s,
-                    settings.delivery_host_cap,
-                ),
+        async with connect(self._engine) as conn:
+            found = deliveries.AsyncQuerier(conn).claim_deliveries(
+                owner=self._owner,
+                max_deliveries=min(free, settings.delivery_batch),
+                lease=timedelta(seconds=settings.delivery_lease_s),
+                host_cap=settings.delivery_host_cap,
             )
-            deliveries = await cur.fetchall()
-        for delivery in deliveries:
+            claimed = [delivery async for delivery in found]
+        for delivery in claimed:
             task = asyncio.create_task(self._run_attempt(delivery))
             self._in_flight.add(task)
             task.add_done_callback(self._in_flight.discard)
-        return len(deliveries)
+        return len(claimed)
 
     async def drain(self) -> None:
         """Waits for every attempt that has started."""
@@ -187,7 +183,7 @@ class DeliveryWorker:
         while not stop.is_set():
             try:
                 claimed = await self.step()
-            except (psycopg.Error, PoolTimeout) as exc:
+            except DatabaseError as exc:
                 log.warning("claim_failed", error=type(exc).__name__)
                 await sleep_until_stop(stop, ERROR_SLEEP_S)
                 continue
@@ -201,7 +197,7 @@ class DeliveryWorker:
                 await sleep_until_stop(stop, IDLE_SLEEP_S)
         await self.drain()
 
-    async def _run_attempt(self, delivery: dict[str, Any]) -> None:
+    async def _run_attempt(self, delivery: deliveries.ClaimDeliveriesRow) -> None:
         """Runs one attempt and keeps any error away from the worker loop.
 
         An error that reaches this point came from the database: the attempt
@@ -212,20 +208,20 @@ class DeliveryWorker:
         try:
             await self._attempt(delivery)
         except Exception as exc:  # One bad callback must not stop the worker.
-            request_id = str(delivery["request_id"])
+            request_id = str(delivery.request_id)
             log.error("attempt_error", request_id=request_id, error=type(exc).__name__)
 
-    async def _attempt(self, delivery: dict[str, Any]) -> None:
-        request_id = delivery["request_id"]
+    async def _attempt(self, delivery: deliveries.ClaimDeliveriesRow) -> None:
+        request_id = delivery.request_id
         started_at = datetime.now(UTC)
         started = time.monotonic()
         request = await self._load_request(request_id)
         # The span never records an exception: its text can hold a resolved address.
         with tracer.start_as_current_span(
             "callback.attempt",
-            context=parent_context(request["traceparent"]),
+            context=parent_context(request.traceparent),
             kind=SpanKind.CLIENT,
-            attributes={"request.id": str(request_id), "attempt.number": delivery["attempt_count"]},
+            attributes={"request.id": str(request_id), "attempt.number": delivery.attempt_count},
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
@@ -261,7 +257,7 @@ class DeliveryWorker:
             log.info(
                 "delivery_attempt" if recorded else "delivery_lease_lost",
                 request_id=str(request_id),
-                attempt=delivery["attempt_count"],
+                attempt=delivery.attempt_count,
                 outcome=outcome,
                 http_status=result.http_status,
                 error_kind=error_kind,
@@ -269,7 +265,7 @@ class DeliveryWorker:
             )
 
     def _decide(
-        self, result: SendResult, delivery: dict[str, Any]
+        self, result: SendResult, delivery: deliveries.ClaimDeliveriesRow
     ) -> tuple[str, str | None, datetime | None]:
         """Returns ``(outcome, error_kind, next_attempt_at)`` for ``record_attempt``."""
         if result.error_kind is None:
@@ -279,32 +275,33 @@ class DeliveryWorker:
         decision = decide_retry(
             result.error_kind,
             # A redelivery starts the retry limits over, but not the attempt numbers.
-            delivery["attempt_count"] - delivery["attempts_before_redelivery"],
-            delivery["first_attempt_at"],
+            delivery.attempt_count - delivery.attempts_before_redelivery,
+            required(delivery.first_attempt_at, "first attempt time"),
             datetime.now(UTC),
             result.retry_after_s,
             self._settings,
         )
         return decision.outcome, decision.error_kind, decision.next_attempt_at
 
-    async def _send(self, request: dict[str, Any]) -> SendResult:
+    async def _send(self, request: deliveries.GetCallbackRequestRow) -> SendResult:
         """Sends one signed callback and reports what happened. Sends nothing if it must not."""
-        if request["revoked_at"] is not None:
+        if request.revoked_at is not None:
             return SendResult(None, "key_revoked", retryable=False)
+        callback_url = required(request.callback_url, "callback URL")
         try:
-            target = parse_callback_url(request["callback_url"], self._settings)
+            target = parse_callback_url(callback_url, self._settings)
         except CallbackUrlError:
             return SendResult(None, "blocked_url", retryable=False)
 
         body = callback_body(request)
-        message_id = str(request["id"])
+        message_id = str(request.id)
         timestamp = int(time.time())
         headers = {
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
             "webhook-id": message_id,
             "webhook-timestamp": str(timestamp),
-            "webhook-signature": sign(request["webhook_secret"], message_id, timestamp, body),
+            "webhook-signature": sign(request.webhook_secret, message_id, timestamp, body),
         }
         inject_traceparent(headers)
         status: int | None = None
@@ -331,23 +328,17 @@ class DeliveryWorker:
         retry_after_s = parse_retry_after(retry_after, datetime.now(UTC)) if retryable else None
         return SendResult(status, error_kind, retryable, retry_after_s)
 
-    async def _load_request(self, request_id: Any) -> dict[str, Any]:
+    async def _load_request(self, request_id: UUID) -> deliveries.GetCallbackRequestRow:
         """Loads what the callback needs, with the caller's current secret and revocation."""
-        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                "select r.id, r.status, r.digest_hex, r.iterations, r.error, r.callback_url,"
-                " r.created_at, r.finished_at, r.traceparent, k.webhook_secret, k.revoked_at"
-                " from requests r join api_keys k on k.id = r.api_key_id where r.id = %s",
-                (request_id,),
-            )
-            row = await cur.fetchone()
+        async with connect(self._engine) as conn:
+            row = await deliveries.AsyncQuerier(conn).get_callback_request(id=request_id)
         if row is None:
             raise LookupError("The request for a claimed delivery doesn't exist.")
         return row
 
     async def _record(
         self,
-        request_id: Any,
+        request_id: UUID,
         outcome: str,
         started_at: datetime,
         duration_ms: int,
@@ -356,26 +347,20 @@ class DeliveryWorker:
         next_attempt_at: datetime | None,
     ) -> bool:
         """Saves the outcome of an attempt. Returns false if the lease was lost."""
-        params = (
-            request_id,
-            self._owner,
-            outcome,
-            started_at,
-            duration_ms,
-            http_status,
-            error_kind,
-            next_attempt_at,
-        )
 
         async def write() -> bool:
-            async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    "select record_attempt(%s, %s, %s, %s, %s, %s::integer, %s::text,"
-                    " %s::timestamptz) as recorded",
-                    params,
+            async with connect(self._engine) as conn:
+                recorded = await deliveries.AsyncQuerier(conn).record_attempt(
+                    request_id=request_id,
+                    owner=self._owner,
+                    outcome=outcome,
+                    started_at=started_at,
+                    duration_ms=duration_ms,
+                    http_status=http_status,
+                    error_kind=error_kind,
+                    next_attempt_at=next_attempt_at,
                 )
-                row = await cur.fetchone()
-            return bool(row and row["recorded"])
+            return bool(recorded)
 
         return await retry_write(write)
 
@@ -391,15 +376,14 @@ async def main() -> None:
     check_startup_settings(settings)
     owner = worker_owner()
     stop = stop_on_signals()
-    pool = create_pool()
-    await pool.open()
+    engine = create_engine()
     session = create_session(settings)
     log.info("worker_started", owner=owner, concurrency=settings.delivery_concurrency)
     try:
-        await DeliveryWorker(pool, session, settings, owner).run(stop)
+        await DeliveryWorker(engine, session, settings, owner).run(stop)
     finally:
         await session.close()
-        await pool.close()
+        await engine.dispose()
         log.info("worker_stopped", owner=owner)
 
 

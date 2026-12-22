@@ -6,14 +6,16 @@ from uuid import UUID
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, ValidationError
 from redis.exceptions import RedisError
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from callbacks.api.problems import ProblemError
-from callbacks.api.resources import Res, fetch_one
+from callbacks.api.resources import Res
 from callbacks.core.config import get_settings
+from callbacks.core.db import connect
 from callbacks.core.signing import decode_secret
+from callbacks.queries import api_keys
 
 _CACHE_TTL_S = 60
 
@@ -22,24 +24,6 @@ _bearer = HTTPBearer(
     scheme_name="ApiKey",
     description="Send your API key as a bearer token: `Authorization: Bearer <api_key>`.",
 )
-
-_SELECT_KEY = """
-select id, name, rate_per_sec, burst, max_outstanding
-from api_keys
-where key_hash = %(key_hash)s and revoked_at is null
-"""
-
-_UPSERT_KEY = """
-insert into api_keys (name, key_hash, webhook_secret, rate_per_sec, burst, max_outstanding)
-values (
-  %(name)s, %(key_hash)s, %(webhook_secret)s,
-  coalesce(%(rate_per_sec)s, 50), coalesce(%(burst)s, 100), coalesce(%(max_outstanding)s, 2000)
-)
-on conflict (name) do update
-set key_hash = excluded.key_hash, webhook_secret = excluded.webhook_secret,
-    rate_per_sec = excluded.rate_per_sec, burst = excluded.burst,
-    max_outstanding = excluded.max_outstanding
-"""
 
 
 class ApiKey(BaseModel):
@@ -95,15 +79,16 @@ async def authenticate(
     cached = await _read_cache(res, cache_key)
     if cached is not None:
         return cached
-    row = await fetch_one(res.pool, _SELECT_KEY, {"key_hash": key_hash})
+    async with connect(res.engine) as conn:
+        row = await api_keys.AsyncQuerier(conn).get_active_api_key(key_hash=memoryview(key_hash))
     if row is None:
         raise _unauthorized()
-    key = ApiKey.model_validate(row)
+    key = ApiKey.model_validate(row, from_attributes=True)
     await _write_cache(res, cache_key, key)
     return key
 
 
-async def seed_api_keys(pool: AsyncConnectionPool) -> None:
+async def seed_api_keys(engine: AsyncEngine) -> None:
     """Creates or updates the callers listed in ``settings.seed_api_keys``.
 
     Each entry is ``name:api_key:webhook_secret``, optionally followed by
@@ -128,13 +113,12 @@ async def seed_api_keys(pool: AsyncConnectionPool) -> None:
             None,
             None,
         )[:3]
-        params = {
-            "name": name,
-            "key_hash": hashlib.sha256(api_key.encode()).digest(),
-            "webhook_secret": webhook_secret,
-            "rate_per_sec": rate_per_sec,
-            "burst": burst,
-            "max_outstanding": max_outstanding,
-        }
-        async with pool.connection() as conn:
-            await conn.execute(_UPSERT_KEY, params)
+        async with connect(engine) as conn:
+            await api_keys.AsyncQuerier(conn).upsert_api_key(
+                name=name,
+                key_hash=memoryview(hashlib.sha256(api_key.encode()).digest()),
+                webhook_secret=webhook_secret,
+                rate_per_sec=rate_per_sec,
+                burst=burst,
+                max_outstanding=max_outstanding,
+            )

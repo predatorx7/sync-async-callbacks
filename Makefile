@@ -1,4 +1,4 @@
-.PHONY: up up-cdc down logs demo check test load load-spike report openapi migration migrate schema-check deploy-check
+.PHONY: up up-cdc down logs demo check test load load-spike report openapi sqlc sqlc-check migration migrate schema-check deploy-check
 
 up:            ## Build and start the API, both workers, Postgres, and Redis.
 	docker compose --profile load up --build -d
@@ -42,6 +42,12 @@ report:        ## Print the report for the last load run.
 
 openapi:       ## Regenerate api/openapi.json from the code.
 	cd service && uv run python scripts/export_openapi.py
+
+sqlc:          ## Regenerate the query code in service/src/callbacks/queries from service/db/queries.
+	cd service && sqlc generate
+
+sqlc-check:    ## Fail when a query doesn't compile against the schema or the query code is stale.
+	cd service && sqlc diff
 
 migration:     ## Write a migration from your edits to service/db/ddl.sql and functions.sql.
 	cd service && scripts/schema.sh new $(or $(name),$(error Usage: make migration name=<name>))
