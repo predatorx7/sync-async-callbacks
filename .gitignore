@@ -20,3 +20,4 @@ load/results/*
 *.tfplan
 crash.log
 client/.callback.json
+client/.async.json
