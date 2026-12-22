@@ -213,7 +213,7 @@ A `Retry-After` header raises the delay, and the delay is clamped to the 4-hour 
 
 **Context.** One caller's burst shouldn't consume another caller's share, and the limiter must itself be cheap.
 
-**Decision.** A token bucket per API key in Redis, in one Lua script, using the key's `rate_per_sec` and `burst`. Over the limit gives `429` with `Retry-After`. Each key carries its own limits (defaults: 50 requests/s, burst 100, 2,000 outstanding). A seeded caller sets them with `name:key:secret:rate:burst:max_outstanding`.
+**Decision.** A token bucket per API key in Redis, in one Lua script, using the key's `rate_per_sec` and `burst`. Every request costs one token, and a job costs one token per 100,000 iterations (`RATE_COST_ITERATIONS`), so the largest job costs ten. The work time grows in step with the iteration count, which makes the cost known before the work runs; without this, a caller could buy ten times the CPU with the same number of requests. Over the limit gives `429` with `Retry-After`. Each key carries its own limits (defaults: 50 requests/s, burst 100, 2,000 outstanding). A seeded caller sets them with `name:key:secret:rate:burst:max_outstanding`.
 
 **Why.** The script reads and updates the bucket atomically, so replicas share one count. In-process counters break with more than one API replica. Postgres counters add a write to every request.
 
@@ -251,7 +251,7 @@ The Redis client uses a blocking connection pool (64 connections) with a 0.25 s 
 
 **Context.** The interesting logic is the queue: leases, `SKIP LOCKED`, atomic state changes, and per-host caps.
 
-**Decision.** The API and workers use psycopg with hand-written SQL. [`ddl.sql`](../service/db/ddl.sql) is the single source of truth for the schema, and queue transitions are SQL functions.
+**Decision.** The API and workers use psycopg with hand-written SQL. [`ddl.sql`](../service/db/ddl.sql) is the declared schema, and queue transitions are SQL functions. dbmate applies timestamped migrations, pg-schema-diff writes each new migration from an edit to the declared schema, and CI fails when the two disagree. Generated query code (sqlc) was tried and left out: its Python plugin only targets SQLAlchemy connections, which would replace the psycopg pool and its error handling on the hot path.
 
 **Why.**
 
@@ -259,7 +259,7 @@ The Redis client uses a blocking connection pool (64 connections) with a 0.25 s 
 - A function runs in one round trip and one transaction, so a worker can't leave a half-done transition.
 - You can read and test the queue in `psql` without running Python.
 
-**Trade-offs and alternatives.** Callers of the functions aren't type-checked against the SQL by a compiler. A code generator such as [sqlc](https://github.com/sqlc-dev/sqlc-gen-python) would fix that and is not built. Migrations aren't built either: the schema applies once when the database is created (see [Not built](#not-built-and-when-it-becomes-worth-building)).
+**Trade-offs and alternatives.** Callers of the functions aren't type-checked against the SQL by a compiler. [sqlc](https://github.com/sqlc-dev/sqlc-gen-python) typed every query in a trial, including the set-returning functions, but its generated Python runs only on SQLAlchemy connections. Adopting it means replacing the psycopg pool, every psycopg error handler, and the retry helper, so it's left out. pg-schema-diff doesn't compare publications, so a change to `outbox_pub` needs a hand-written migration.
 
 ### Open-model load testing
 
@@ -455,7 +455,6 @@ The outbox and CDC transport and OpenTelemetry are built, and both are opt-in. E
 | --- | --- |
 | AWS deployment (ECS Fargate, separate sync and async API services, RDS Multi-AZ, MSK, ElastiCache, ALB with WAF, Smokescreen, autoscaling on oldest job age) | You run it for real callers. See [ARCHITECTURE.md](ARCHITECTURE.md#production-deployment-designed). |
 | Per-host circuit breaker | A few dead hosts waste a noticeable share of delivery capacity, even with the per-host cap. |
-| Migrations with [pg-schema-diff](https://github.com/stripe/pg-schema-diff) | The first schema change on a database that holds data you keep. |
 | Table partitioning for retention | Old `requests` and `delivery_attempts` rows slow queries or vacuum. Drop whole partitions instead of deleting rows. |
 | Registered webhook endpoints | Callers want many event types or several subscribers, or you need to verify that a caller owns its endpoint. |
 | Key self-service | Outside customers sign up themselves. Hashed keys with scopes, or OAuth 2.0 client credentials. |

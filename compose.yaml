@@ -18,12 +18,15 @@ x-service: &service
     REDIS_URL: redis://redis:6379/0
     # "pg" (the default) or "cdc". Kafka is contacted only with "cdc".
     JOB_TRANSPORT: ${JOB_TRANSPORT:-pg}
+    # "thread" (the default) or "process": the pool that runs the hashing.
+    WORK_EXECUTOR: ${WORK_EXECUTOR:-thread}
     KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     # Telemetry is off while this is empty, which is the default.
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   depends_on:
     postgres: {condition: service_healthy}
     redis: {condition: service_healthy}
+    migrate: {condition: service_completed_successfully}
   init: true
   restart: unless-stopped
 
@@ -39,8 +42,6 @@ services:
     # filling the disk with write-ahead log.
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=1GB"]
     volumes:
-      - ./service/db/ddl.sql:/docker-entrypoint-initdb.d/01-ddl.sql:ro
-      - ./service/db/functions.sql:/docker-entrypoint-initdb.d/02-functions.sql:ro
       - pgdata:/var/lib/postgresql
     ports: ["127.0.0.1:5432:5432"]
     healthcheck:
@@ -48,6 +49,19 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
+
+  # Applies the migrations that the database doesn't have yet, then exits. The
+  # API and the workers start only after it succeeds. The schema dump of dbmate
+  # is off: the declared schema is service/db/ddl.sql and functions.sql.
+  migrate:
+    image: ghcr.io/amacneil/dbmate:2.39.0
+    command: ["--wait", "--no-dump-schema", "up"]
+    environment:
+      DATABASE_URL: postgres://callbacks:callbacks@postgres:5432/callbacks?sslmode=disable
+    volumes:
+      - ./service/db/migrations:/db/migrations:ro
+    depends_on:
+      postgres: {condition: service_healthy}
 
   redis:
     image: valkey/valkey:8
@@ -123,6 +137,8 @@ services:
       - debezium-data:/debezium/data
     depends_on:
       postgres: {condition: service_healthy}
+      # Debezium needs the publication, which a migration creates.
+      migrate: {condition: service_completed_successfully}
       kafka: {condition: service_healthy}
     restart: unless-stopped
 

@@ -146,7 +146,20 @@ In a separate test, the receiver answered `503` to everything while 501
 requests were accepted. After it recovered, 487 callbacks arrived within 45
 seconds, and the rest followed as their backoff timers ran out.
 
-## Optional: jobs through Debezium and Kafka
+## Opt-in features
+
+Three features are built and tested, but off until you turn them on. The
+default start stays small: five containers, one database, one command. Each
+feature below adds moving parts that cost memory, start-up time, or latency,
+and each one pays for itself only under certain conditions.
+
+| Feature | Turn it on with | Turn it on when |
+| --- | --- | --- |
+| Jobs through Debezium and Kafka | `make up-cdc` | Other systems need the job events, or the queue outgrows one Postgres server |
+| Traces and metrics | The `observability` profile | The service runs anywhere you can't read every log line yourself |
+| Process pool for the hashing | `WORK_EXECUTOR=process` | The work changes to code that holds Python's interpreter lock |
+
+### Jobs through Debezium and Kafka
 
 By default, the compute worker claims jobs straight from Postgres. A second
 transport is built in and off by default:
@@ -183,7 +196,32 @@ system takes, and what keeps it safe:
 - **Debezium falls far behind.** Postgres keeps at most 1 GB of write-ahead
   log for it, so a stalled reader can't fill the disk.
 
-## Optional: traces and metrics
+Advantages:
+
+- The compute workers stop polling Postgres, so the queue no longer adds read
+  load and row locks to the database that also serves the API.
+- Kafka keeps the events, so other consumers (analytics, billing, audit) can
+  read the same stream without touching the service's tables.
+- Kafka partitions spread jobs across many workers without the workers
+  competing for the same rows.
+- The outbox row is written in the same statement as the request, so a job
+  can't be accepted without its event, or the other way round.
+
+Disadvantages:
+
+- Two more systems to run, watch, and upgrade, both of them JVM services
+  that need their own memory.
+- About 50 ms more latency per job, and no more throughput at this size.
+- More ways to fail: a stalled replication slot holds write-ahead log, and a
+  consumer that falls behind needs its own alerting.
+- Messages can arrive more than once, so the worker has to claim each job by
+  id and skip the ones that are already done.
+
+Turn it on when a single Postgres server can no longer carry the queue next
+to the API traffic, or when a second system needs the events. Until then the
+Postgres queue is faster, has fewer parts, and is easier to reason about.
+
+### Traces and metrics
 
 The service writes structured JSON logs. OpenTelemetry tracing and metrics are
 built in and off by default. To turn them on with a local Grafana:
@@ -197,6 +235,109 @@ Open Grafana at <http://localhost:3000>. One trace follows an async request
 from the API, through the job, to every callback attempt. The **Callbacks**
 dashboard shows accepted and refused requests, job duration, delivery
 outcomes, and the age of the oldest queued job.
+
+Advantages:
+
+- One trace shows where the time went for a single request across all three
+  processes, including every callback attempt.
+- The dashboard shows overload as it builds: refusals, job duration, and the
+  age of the oldest queued job.
+- The data leaves the service as OTLP, a vendor-neutral format, so the same
+  setup works with any backend that accepts it.
+
+Turn it on in any shared or deployed environment. Leave it off for a quick
+local run, where the JSON logs and `GET /requests/{id}` answer the same
+questions.
+
+### Process pool for the hashing
+
+The hashing runs in a thread pool with one thread per CPU core. Threads work
+here because `hashlib.pbkdf2_hmac` releases Python's interpreter lock while it
+runs. To use processes instead:
+
+```sh
+WORK_EXECUTOR=process make up
+```
+
+Measured with 700 requests per second offered for 20 seconds, which is about
+twice what the machine can do:
+
+| Pool | Sync, peak completed per second | Async, peak jobs per second |
+| --- | ---: | ---: |
+| Threads (default) | 340 | 343 |
+| Processes | 317 | 313 |
+
+Threads were a little faster, because a process pool has to copy each input
+and result between processes.
+
+Advantages of processes: work that holds the interpreter lock (pure Python
+code) still uses every core, and a crash in the work can't take the API
+process down with it.
+
+Disadvantages: more memory, slower start, the copying cost above, and nothing
+gained for work that already releases the lock.
+
+Turn it on when the work function changes to something that doesn't release
+the lock. For this hash, threads are the better choice.
+
+## Raising the request rate
+
+The hashing sets the limit. One job at 100,000 iterations uses about 26 ms of
+one CPU core, so 12 cores can finish at most about 470 jobs per second. The
+tests above reached about 340, because the load generator, the receiver,
+Postgres, and Redis share the same cores.
+
+To see the next limit, the same test ran with cheap work (1,000 iterations)
+and 3,000 requests per second offered for 20 seconds:
+
+| Setup | Sync requests completed | Sync, peak per second | Async, peak jobs per second |
+| --- | ---: | ---: | ---: |
+| One API process (default) | 5,512 | 898 | 840 |
+| Four API processes | 45,262 | 3,418 | 1,089 |
+
+With cheap work, the single API process is the limit, and more API processes
+raise the sync rate almost in step. The async rate then stops at the single
+compute worker process.
+
+Ways to go faster, cheapest first:
+
+1. **Run the load generator on another machine.** It competes with the
+   hashing for the same cores.
+1. **Run more API processes** (`uvicorn --workers 4`) once the work is cheap.
+   Each process has its own database pool, so lower `DB_POOL_MAX` or put a
+   connection pooler in front of Postgres. Each process also has its own
+   hashing threads, so set `WORK_THREADS` to the core count divided by the
+   number of processes. Four processes with the default
+   pool size ran into the Postgres limit of 100 connections in this test.
+1. **Run more compute workers.** They keep no state, and the queue hands each
+   job to one worker only, so another container or another machine adds its
+   cores directly.
+1. **Add machines.** Past one computer's cores, this is the only way up. The
+   API, both workers, and the queue already support it.
+
+Accepting `/async` requests faster than the workers finish them doesn't help.
+The queue grows until the oldest job is 30 seconds old, and then the service
+refuses new work on purpose.
+
+## Command-line client
+
+`client/` holds one small script per endpoint. Each one is a single `curl`
+call, so it also documents the request. The scripts need `curl` and `jq`.
+
+```sh
+cp client/.env.example client/.env
+client/sync.sh
+client/async.sh             # prints the request id
+client/get.sh <id>          # the request and its callback attempts
+client/list.sh async
+client/redeliver.sh <id>
+```
+
+## Deploy to AWS
+
+The `deploy/` directory holds OpenTofu files that run the whole stack on one
+EC2 server, with HTTPS on your own domain. It's one server, not a highly
+available setup. See [the deployment guide](deploy/README.md).
 
 ## Key design decisions
 
@@ -219,7 +360,8 @@ Each of these is explained, with the alternatives, in
 - **Each caller has its own signing secret.** Callbacks follow the
   [Standard Webhooks](https://www.standardwebhooks.com/) format, with a fresh
   timestamp on every attempt.
-- **Overload is refused early and fairly.** A rate limit per caller, a short
+- **Overload is refused early and fairly.** A rate limit per caller that
+  charges a job by its size (one token per 100,000 iterations), a short
   wait for `/sync`, a queue-delay limit for `/async`, and a per-caller cap on
   unfinished work. Every refusal carries `Retry-After`.
 - **Authentication never fails open.** If Redis is down, key lookups fall back
@@ -237,7 +379,9 @@ service/
     core/             the work function, settings, URL guard, signing, backoff
     workers/          compute worker (Postgres and Kafka), delivery worker, gauges
   tests/
+client/               one curl script per endpoint
 load/                 k6 scenarios, callback receiver, report script
+deploy/               OpenTofu files for a single-server AWS deployment
 cdc/                  Debezium configuration for the optional transport
 observability/        Grafana dashboard for the optional telemetry
 docs/                 architecture, design, and how AI tools were used
@@ -252,9 +396,33 @@ make test     # tests; needs Postgres and Redis from `make up`
 make openapi  # regenerate api/openapi.json
 ```
 
+CI also attaches an SPDX software bill of materials to every run.
+
 Stop the two worker containers before you run the tests
 (`docker compose stop compute-worker delivery-worker`). The tests run their
 own workers against the same database.
+
+### Database schema
+
+`service/db/ddl.sql` and `service/db/functions.sql` are the declared schema.
+A database gets the schema from the migrations in `service/db/migrations/`,
+which the `migrate` service applies with [dbmate](https://github.com/amacneil/dbmate)
+each time you run `make up`.
+
+To change the schema:
+
+1. Edit `ddl.sql` or `functions.sql`.
+1. Run `make migration name=<name>`. It compares the existing migrations with
+   the declared schema, using
+   [pg-schema-diff](https://github.com/stripe/pg-schema-diff), and writes a
+   new migration file.
+1. Review the file and write its `-- migrate:down` part.
+1. Run `make migrate` to apply it to your local database.
+
+`make schema-check` fails when the migrations and the declared schema differ,
+and CI runs it. These commands need `dbmate` 2.39.0 and `pg-schema-diff`
+1.0.10 on your `PATH`, and the stack running. pg-schema-diff doesn't compare
+publications, so write a change to `outbox_pub` by hand.
 
 ## Limits
 

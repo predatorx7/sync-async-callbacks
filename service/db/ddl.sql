@@ -1,5 +1,7 @@
--- Schema. This file is the single source of truth for the database.
--- It is applied once, when the Postgres container is first created.
+-- Schema. This file and functions.sql are the declared schema: the single
+-- source of truth for the database. A database gets the schema from the
+-- migrations in db/migrations. After you edit this file, run
+-- "make migration name=<name>" to write the migration for your change.
 
 create type request_mode as enum ('sync', 'async');
 create type request_status as enum ('queued', 'running', 'succeeded', 'failed');

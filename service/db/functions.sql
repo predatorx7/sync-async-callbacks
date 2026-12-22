@@ -1,6 +1,6 @@
 -- Queue steps. Workers call these functions; they never write queue state
--- with ad hoc SQL. Every function uses "create or replace", so you can apply
--- this file again to a database that already has them.
+-- with ad hoc SQL. This file is part of the declared schema (see ddl.sql):
+-- after you edit it, run "make migration name=<name>".
 
 -- Starts the given jobs for p_owner. This is the only statement that turns a
 -- job into a running one, and it rechecks that each job can still be claimed:

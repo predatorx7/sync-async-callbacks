@@ -165,7 +165,7 @@ flowchart LR
   dw -.-> lg
 ```
 
-`docker compose up --build` starts the five core services. `docker compose --profile load up --build` also starts the callback receiver that the load tests use. The Postgres container applies `ddl.sql` and then `functions.sql` the first time it creates the volume. Postgres always runs with `wal_level=logical` and `max_slot_wal_keep_size=1GB`, whichever transport you use.
+`docker compose up --build` starts the five core services. `docker compose --profile load up --build` also starts the callback receiver that the load tests use. A one-shot `migrate` container applies the migrations in `service/db/migrations/` with dbmate on every start, and the API and the workers wait for it. Postgres always runs with `wal_level=logical` and `max_slot_wal_keep_size=1GB`, whichever transport you use.
 
 To turn on the opt-in parts:
 
@@ -500,7 +500,7 @@ erDiagram
   }
 ```
 
-[`service/db/ddl.sql`](../service/db/ddl.sql) is the single source of truth for the schema. The diagram shows key columns only. `outbox` is written only with the `cdc` transport.
+[`service/db/ddl.sql`](../service/db/ddl.sql) is the declared schema, and the migrations in `service/db/migrations/` bring a database to it. The diagram shows key columns only. `outbox` is written only with the `cdc` transport.
 
 Notice these choices:
 

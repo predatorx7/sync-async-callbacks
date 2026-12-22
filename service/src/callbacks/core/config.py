@@ -33,6 +33,8 @@ class Settings(BaseSettings):
 
     # The work
     max_iterations: int = 1_000_000
+    # A job costs one rate-limit token per this many iterations, rounded up.
+    rate_cost_iterations: int = 100_000
     work_threads: int = 0  # 0 means one per CPU core
     work_executor: str = "thread"  # "thread" or "process"
 

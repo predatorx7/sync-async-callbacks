@@ -1,0 +1,75 @@
+#!/bin/bash
+# First-boot setup, run once by cloud-init as root. OpenTofu fills in the
+# $${...} values before the server sees this file.
+# Output goes to /var/log/cloud-init-output.log.
+set -euo pipefail
+
+# cloud-init doesn't set HOME, and Docker and Git both need it.
+export HOME=/root
+
+APP_DIR=/opt/callbacks
+PLUGIN_DIR=/usr/local/lib/docker/cli-plugins
+
+# The Elastic IP is attached while this script runs, which can break one
+# download. Retry network steps instead of failing the whole setup.
+retry() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    "$@" && return 0
+    echo "Attempt $attempt failed: $*" >&2
+    sleep 15
+  done
+  return 1
+}
+
+# Downloads a Docker CLI plugin and refuses it unless the checksum matches.
+install_plugin() {
+  local name=$1 url=$2 sha256=$3
+  retry curl --fail --silent --show-error --location --output "$PLUGIN_DIR/$name" "$url"
+  echo "$sha256  $PLUGIN_DIR/$name" | sha256sum --check -
+  chmod +x "$PLUGIN_DIR/$name"
+}
+
+retry dnf install -y docker git
+
+mkdir -p "$PLUGIN_DIR"
+install_plugin docker-compose \
+  "https://github.com/docker/compose/releases/download/${compose_version}/docker-compose-linux-aarch64" \
+  "${compose_sha256}"
+install_plugin docker-buildx \
+  "https://github.com/docker/buildx/releases/download/${buildx_version}/buildx-${buildx_version}.linux-arm64" \
+  "${buildx_sha256}"
+
+# Cap the container logs, so they can't fill the disk.
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{
+  "log-driver": "json-file",
+  "log-opts": {"max-size": "50m", "max-file": "3"}
+}
+JSON
+
+# "enable" starts Docker again after a reboot. Docker then restarts every
+# container, because each one has a restart policy.
+systemctl enable --now docker
+
+retry git clone "${repo_url}" "$APP_DIR"
+cd "$APP_DIR"
+git checkout "${git_ref}"
+
+# Docker Compose reads .env from the project directory. COMPOSE_FILE and
+# COMPOSE_PROFILES make a plain "docker compose ..." in this directory act on
+# the production stack.
+umask 077
+cat > .env <<'ENV'
+COMPOSE_FILE=compose.yaml:deploy/compose.prod.yaml
+COMPOSE_PROFILES=observability
+API_HOST=${api_host}
+GRAFANA_HOST=${grafana_host}
+POSTGRES_PASSWORD='${postgres_password}'
+INPUT_HMAC_KEY='${input_hmac_key}'
+SEED_API_KEYS='${seed_api_keys}'
+GRAFANA_ADMIN_PASSWORD='${grafana_admin_password}'
+ENV
+
+retry docker compose up --detach --build

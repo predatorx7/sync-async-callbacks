@@ -1,4 +1,4 @@
-.PHONY: up up-cdc down logs demo check test load load-spike report openapi
+.PHONY: up up-cdc down logs demo check test load load-spike report openapi migration migrate schema-check deploy-check
 
 up:            ## Build and start the API, both workers, Postgres, and Redis.
 	docker compose --profile load up --build -d
@@ -42,3 +42,15 @@ report:        ## Print the report for the last load run.
 
 openapi:       ## Regenerate api/openapi.json from the code.
 	cd service && uv run python scripts/export_openapi.py
+
+migration:     ## Write a migration from your edits to service/db/ddl.sql and functions.sql.
+	cd service && scripts/schema.sh new $(or $(name),$(error Usage: make migration name=<name>))
+
+migrate:       ## Apply the migrations that the running database doesn't have yet.
+	docker compose run --rm migrate
+
+schema-check:  ## Fail when the migrations and the declared schema differ.
+	cd service && scripts/schema.sh check
+
+deploy-check:  ## Format-check and validate the OpenTofu files. Creates nothing.
+	cd deploy && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate

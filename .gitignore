@@ -1,3 +1,5 @@
+# dbmate writes this on a bare `dbmate up`; ddl.sql is the declared schema.
+service/db/schema.sql
 .venv/
 __pycache__/
 *.pyc
@@ -7,3 +9,13 @@ __pycache__/
 load/results/*
 !load/results/.gitkeep
 .DS_Store
+
+# OpenTofu (deploy/). The state holds generated secrets, and a tfvars file
+# holds the real domain. Neither belongs in Git.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+crash.log
