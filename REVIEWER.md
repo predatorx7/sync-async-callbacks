@@ -20,13 +20,25 @@ need `jq`, and the load test needs `k6`.
 ```sh
 git clone https://github.com/predatorx7/sync-async-callbacks.git
 cd sync-async-callbacks
-make up
+make up-otel
 make demo
 ```
 
-`make up` builds the image and starts the API, the two workers, Postgres,
-Redis, and a test receiver for callbacks. A one-shot container applies the
-database migrations first. The first run takes a few minutes.
+`make up-otel` builds the image and starts the API, the two workers,
+Postgres, Redis, and a test receiver for callbacks. A one-shot container
+applies the database migrations first. The first run takes a few minutes.
+
+It also starts a local Grafana at <http://localhost:3000> (port 3000 must be
+free) and turns on traces and metrics, so you can watch what the service
+does:
+
+- **Metrics:** open **Dashboards**, then **Callbacks**.
+- **Traces:** open **Explore**, choose **Tempo**, and search. One trace
+  follows an async request from the API, through the job, to the callback
+  attempt.
+
+Grafana is optional. To start the service without it, run `make up` in place
+of `make up-otel`. Everything else on this page works the same.
 
 `make demo` is a step-by-step tour. It stops before each step so that you can
 read the output:
