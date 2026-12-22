@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sends the callback for a finished request again. Usage: redeliver.sh <id>
+# Queues a callback that ended up dead again. The API answers 409 for a
+# callback in any other state. Usage: redeliver.sh <id>
 
 set -a
 source "$(dirname "$0")/.env"

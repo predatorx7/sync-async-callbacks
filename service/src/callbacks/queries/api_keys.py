@@ -85,7 +85,8 @@ class GetCallerRow:
 
 ROTATE_API_KEY = """-- name: rotate_api_key \\:one
 with old as (
-  select o.id, o.previous_key_hash from api_keys o where o.id = :p3 for update
+  select o.id, o.previous_key_hash from api_keys o
+  where o.id = :p3 and o.revoked_at is null for update
 )
 update api_keys k
 set previous_key_hash = k.key_hash,
@@ -113,7 +114,7 @@ set previous_webhook_secret = webhook_secret,
     previous_webhook_secret_expires_at = now() + :p1\\:\\:interval,
     webhook_secret = :p2,
     webhook_secret_rotated_at = now()
-where id = :p3
+where id = :p3 and revoked_at is null
 returning webhook_secret_rotated_at, previous_webhook_secret_expires_at
 """
 

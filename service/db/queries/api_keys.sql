@@ -36,7 +36,8 @@ where id = sqlc.arg(id) and revoked_at is null;
 -- overlap. The key that was in the previous slot ends now: replaced_key_hash
 -- and ended_key_hash name the cache entries to delete.
 with old as (
-  select o.id, o.previous_key_hash from api_keys o where o.id = sqlc.arg(id) for update
+  select o.id, o.previous_key_hash from api_keys o
+  where o.id = sqlc.arg(id) and o.revoked_at is null for update
 )
 update api_keys k
 set previous_key_hash = k.key_hash,
@@ -56,7 +57,7 @@ set previous_webhook_secret = webhook_secret,
     previous_webhook_secret_expires_at = now() + sqlc.arg(overlap)::interval,
     webhook_secret = sqlc.arg(webhook_secret),
     webhook_secret_rotated_at = now()
-where id = sqlc.arg(id)
+where id = sqlc.arg(id) and revoked_at is null
 returning webhook_secret_rotated_at, previous_webhook_secret_expires_at;
 
 -- name: UpsertApiKey :exec

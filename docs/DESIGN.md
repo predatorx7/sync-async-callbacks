@@ -1,6 +1,6 @@
 # Design
 
-This document explains why the system is built the way it is. For what the system is and how its parts connect, see [ARCHITECTURE.md](ARCHITECTURE.md). The README and `load/results/` hold the load-test results. This document quotes a measurement only where it supports a decision.
+This document explains why the system is built the way it is. For what the system is and how its parts connect, see [ARCHITECTURE.md](ARCHITECTURE.md). The [README](../README.md#results) holds the load-test results, and `load/results/` receives the report of each run you make. This document quotes a measurement only where it supports a decision.
 
 Numbers in this document are of two kinds:
 
@@ -26,14 +26,14 @@ Everything else is a design target.
 
 **Context.** Both endpoints run the same deterministic work. The work has to load the CPU enough to show overload on a laptop, have a cost you can tune with one number, and give the same output for the same input so that a retry is safe.
 
-**Decision.** `derive(text, salt, iterations)` computes PBKDF2-HMAC-SHA256 ([RFC 8018](https://www.rfc-editor.org/rfc/rfc8018)). It runs in a thread pool with one thread per CPU core. `WORK_EXECUTOR=process` switches to a process pool.
+**Decision.** `derive(text, salt, iterations)` computes PBKDF2-HMAC-SHA256 ([RFC 8018](https://www.rfc-editor.org/rfc/rfc8018)). It runs in a thread pool with one thread per CPU core (`WORK_THREADS` sets another number). `WORK_EXECUTOR=process` switches to a process pool. In the API, a counter of free slots guards the pool, and `/sync` answers `503` when no slot frees in time.
 
 **Why.**
 
 - `hashlib.pbkdf2_hmac` releases the GIL, so threads use every core. Measured: 8 jobs took 220 ms in sequence and 36 ms on 8 threads.
-- One job at 100,000 iterations takes about 28 ms (measured), and `iterations` scales the cost linearly, up to `max_iterations`.
+- One job at 100,000 iterations takes about 26 ms (measured), and `iterations` scales the cost linearly, up to `max_iterations`.
 - The same input always gives the same digest, so a job that runs twice produces the same result.
-- Threads and processes performed alike in a short comparison. Threads are the default because they are lighter; processes add crash isolation and the option to kill a stuck job.
+- Threads were a little faster than processes in the comparison in the [README](../README.md#process-pool-for-the-hashing) (measured: a peak of 340 sync requests per second against 317), because a process pool copies each input and result between processes. Threads are the default; processes add crash isolation and the option to kill a stuck job.
 
 **Trade-offs and alternatives.**
 
@@ -45,6 +45,8 @@ Everything else is a design target.
 | scrypt, Argon2 | Memory-hard: memory runs out before CPU does. |
 | Pure-Python loop | Holds the GIL, so threads don't help. |
 | Call to an outside API | Not deterministic. |
+
+The slot counter is per API process, which is safe because it guards only the pool of that process. The cost: with several API processes on one machine, each one starts its own pool. Set `WORK_THREADS` to the core count divided by the number of processes, or the processes together run more hashing threads than the machine has cores.
 
 ### Postgres as store and queue, and when to move to a broker
 
@@ -88,7 +90,7 @@ Options considered for a relay or broker beyond that: your own relay on `pglogre
 
 **What it costs.**
 
-- **Latency.** Measured on the steady 300 requests/s run for 30 seconds, time to callback is p50 0.09 s, p95 0.19 s, p99 0.23 s with the Postgres transport, and p50 0.14 s, p95 0.24 s, p99 0.28 s with CDC. Nothing went missing in either run, and CDC produced no duplicates. The extra hop costs about 50 ms.
+- **Latency.** Measured on the steady 300 requests/s run for 30 seconds, time to callback is p50 0.09 s, p95 0.17 s, p99 0.23 s with the Postgres transport, and p50 0.14 s, p95 0.24 s, p99 0.28 s with CDC. Nothing went missing in either run, and CDC produced no duplicates. The extra hop costs about 50 ms.
 - **Failure handling.** With Debezium stopped, 20 requests stayed `queued`. The fallback claimed them at about 34 s and all were delivered. After Debezium restarted, the compute worker skipped the late messages, with no duplicate callbacks. With the compute worker killed mid-run in CDC mode, 9,000 requests were accepted, and none went missing or arrived twice.
 - **Delay when the pipeline stalls.** A job that Kafka doesn't deliver waits at least `cdc_fallback_after_s` for the fallback.
 - **Operations.** Debezium keeps its offsets in a file on a Docker volume, and the local Kafka is one node with no replication. If Postgres invalidates the slot at the WAL cap, you must drop the slot by hand before Debezium takes a new snapshot (see [Known gaps](#known-gaps)). `snapshot.mode=when_needed` then publishes the outbox rows again, and the duplicates are harmless.
@@ -163,13 +165,13 @@ A `Retry-After` header raises the delay, and the delay is clamped to the 4-hour 
 - Syntax-only admission keeps DNS off the request path, so a slow resolver can't slow `/async`.
 - The address rules follow [RFC 6890](https://www.rfc-editor.org/rfc/rfc6890) and the [OWASP SSRF cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html).
 
-**Trade-offs and alternatives.** The check lives in the application, so a bug there is a hole. In production, an egress proxy ([Smokescreen](https://github.com/stripe/smokescreen)) is a second wall, and delivery workers get no other route out (designed, not built). `httpx` would work, but pinning an IP while keeping SNI is awkward there. In development, `CALLBACK_ALLOW_PRIVATE` lets the `host:port` targets you list through, over plain `http` too, for the local receiver. It has no effect outside `ENV=dev`; leave it empty in production.
+**Trade-offs and alternatives.** The check lives in the application, so a bug there is a hole. In production, an egress proxy ([Smokescreen](https://github.com/stripe/smokescreen)) is a second wall, and delivery workers get no other route out. That is design only: in the AWS deployment files, callbacks leave through a NAT gateway, on port 443 only. `httpx` would work, but pinning an IP while keeping SNI is awkward there. In development, `CALLBACK_ALLOW_PRIVATE` lets the `host:port` targets you list through, over plain `http` too, for the local receiver. It has no effect outside `ENV=dev`; leave it empty in production.
 
 ### Per-caller signing with fresh timestamps
 
 **Context.** A receiver needs to know a callback came from this service and wasn't replayed.
 
-**Decision.** Callbacks follow [Standard Webhooks](https://www.standardwebhooks.com): the headers `webhook-id`, `webhook-timestamp`, and `webhook-signature`, where the signature is `v1,` plus the base64 HMAC-SHA256 of `{id}.{timestamp}.{body}`. Each caller has its own secret (`api_keys.webhook_secret`). `webhook-id` is the request id and stays the same across retries. The timestamp and signature are new on every attempt.
+**Decision.** Callbacks follow [Standard Webhooks](https://www.standardwebhooks.com): the headers `webhook-id`, `webhook-timestamp`, and `webhook-signature`, where the signature is `v1,` plus the base64 HMAC-SHA256 of `{id}.{timestamp}.{body}`. Each caller has its own secret (`api_keys.webhook_secret`), which signup generates and the caller can rotate. `webhook-id` is the request id and stays the same across retries. The timestamp and signature are new on every attempt. While a secret rotation's overlap lasts, the header holds two signatures (see [Signup and credential rotation](#signup-and-credential-rotation)).
 
 **Why.**
 
@@ -177,7 +179,7 @@ A `Retry-After` header raises the delay, and the delay is clamped to the 4-hour 
 - A fresh timestamp lets the receiver reject old captured requests (a typical window is 5 minutes) even for the 10th retry of a callback that is hours old. A fixed timestamp would force the receiver to accept stale ones.
 - A stable `webhook-id` gives the receiver a deduplication key.
 
-**Trade-offs and alternatives.** The secret is stored as plain text, because the service needs it to sign. The service checks the secrets of seeded callers at startup and stops if one can't sign, because every callback for that caller would fail later. Secret rotation (sign with the current and the previous secret) isn't built. [RFC 9421](https://www.rfc-editor.org/rfc/rfc9421) HTTP message signatures are the heavier IETF alternative; Standard Webhooks has libraries in most languages.
+**Trade-offs and alternatives.** The secret is stored as plain text, because the service needs it to sign. The service checks the secrets of seeded callers at startup and stops if one can't sign, because every callback for that caller would fail later. A secret that signup or a rotation generates is always valid. [RFC 9421](https://www.rfc-editor.org/rfc/rfc9421) HTTP message signatures are the heavier IETF alternative; Standard Webhooks has libraries in most languages.
 
 ### Admission, backpressure, and fair share
 
@@ -200,7 +202,7 @@ A `Retry-After` header raises the delay, and the delay is clamped to the 4-hour 
 - **Fair share counts undelivered callbacks.** A caller whose receiver is down accumulates outstanding work and gets `429` alone. Other callers are unaffected.
 - **Example (checked).** Suppose capacity is 280 jobs/s and arrivals are 400/s. These numbers illustrate the arithmetic and are not measurements. With no limit, the backlog grows by 120 jobs/s, which is 7,200 jobs after 60 s, and the newest job waits 7,200 / 280 = 25.7 s. The number keeps growing for as long as the overload lasts. With the limits, the excess gets an instant `429`, and accepted work stays fast.
 
-- **Measured.** In a spike to 800 requests/s, `/sync` accepted 14,590 requests and refused 12,768 with `503`, and accepted requests had p99 271 ms. `/async` accepted 26,481 and refused 876 with `429`. Every callback arrived once. Time to callback had p99 39 s against the 30 s queue-delay limit.
+- **Measured.** In a spike to 800 requests/s, `/sync` accepted 14,287 requests and refused 13,070 with `503`, and accepted requests had p99 284 ms. `/async` accepted 26,472 and refused 886 with `429`. Every callback arrived once. Time to callback had p99 39 s against the 30 s queue-delay limit. These are the rows of the [results table in the README](../README.md#results), measured before the typed query layer. For the ranges with it, see [the persistence decision](#raw-sql-and-sql-functions-not-an-orm).
 
 **Trade-offs and alternatives.**
 
@@ -208,12 +210,15 @@ A `Retry-After` header raises the delay, and the delay is clamped to the 4-hour 
 - If the compute worker stops, the gauges expire after 5 seconds. Admission then reads the queue age from Postgres, which costs one query per request. The per-caller cap isn't enforced until the gauges return. See [known gaps](#known-gaps).
 - The per-host cap is approximate when several workers claim at the same instant.
 - Alternatives: a hard queue-length limit (cheap to build, but blind to job cost), per-request deadlines (see [Breakwater and DAGOR](#references)), and a Postgres count on every request (adds load exactly when load is the problem).
+- Refusing is the fast answer to overload, and adding capacity is the slow one. [Autoscaling](#autoscaling) says how the two combine in the AWS deployment files.
 
 ### Rate limiting in Redis, and what fails open
 
 **Context.** One caller's burst shouldn't consume another caller's share, and the limiter must itself be cheap.
 
-**Decision.** A token bucket per API key in Redis, in one Lua script, using the key's `rate_per_sec` and `burst`. Every request costs one token, and a job costs one token per 100,000 iterations (`RATE_COST_ITERATIONS`), so the largest job costs ten. The work time grows in step with the iteration count, which makes the cost known before the work runs; without this, a caller could buy ten times the CPU with the same number of requests. Over the limit gives `429` with `Retry-After`. Each key carries its own limits (defaults: 50 requests/s, burst 100, 2,000 outstanding). A seeded caller sets them with `name:key:secret:rate:burst:max_outstanding`.
+**Decision.** A token bucket per caller in Redis, in one Lua script, using the caller's `rate_per_sec` and `burst`. Every request costs one token, and a job costs one token per 100,000 iterations (`RATE_COST_ITERATIONS`), rounded up, so the largest job costs ten. The request pays its first token before the body is parsed, and a job pays the rest once the body is valid. The work time grows in step with the iteration count, which makes the cost known before the work runs; without this, a caller could buy ten times the CPU with the same number of requests. Over the limit gives `429` with `Retry-After`. Each caller carries its own limits (defaults: 50 tokens/s, burst 100, 2,000 outstanding). A seeded caller sets them with `name:key:secret:rate:burst:max_outstanding`. A caller that signs up gets the defaults.
+
+A second bucket, per client address, limits `POST /signup`. It uses the same script and fails the other way (see the table, and [Signup and credential rotation](#signup-and-credential-rotation)).
 
 **Why.** The script reads and updates the bucket atomically, so replicas share one count. In-process counters break with more than one API replica. Postgres counters add a write to every request.
 
@@ -221,13 +226,43 @@ A `Retry-After` header raises the delay, and the delay is clamped to the 4-hour 
 
 | Check | Redis error | Reason |
 | --- | --- | --- |
-| Rate limit | Allow | A cache outage shouldn't take the API down. The queue admission and the thread pool still bound the load. |
+| Rate limit per caller | Allow | A cache outage shouldn't take the API down. The caller is known, and the queue admission and the thread pool still bound the load. |
+| Signup limit per client address | Refuse with `503` and `Retry-After` | Signup needs no API key, so this bucket is the only bound on how fast strangers create callers. Existing callers aren't affected. |
 | Admission gauges | Queue age: read Postgres. Caller cap: don't apply it. | Same reason. The queue age is the check that protects the queue, so it has a fallback. |
 | Authentication | Read Postgres | Authentication never fails open. A miss or an error falls back to the database. |
 
 The Redis client uses a blocking connection pool (64 connections) with a 0.25 s timeout for a free connection, for the connect, and for the reply. A burst of requests waits briefly for a connection instead of failing at once, so a burst alone can't switch the rate limit off. An unreachable Redis costs a short wait and never a hang.
 
-**Trade-offs and alternatives.** While Redis is down, rate limits don't apply, so a noisy caller is bounded only by admission and by compute slots. The key cache has a 60-second TTL, so a revoked key can still authenticate from the cache for up to 60 seconds.
+**Trade-offs and alternatives.** While Redis is down, the per-caller rate limit doesn't apply, so a noisy caller is bounded only by admission and by compute slots, and nobody can sign up. A cost above the bucket size is charged as the bucket size, so a caller with a small `burst` can still run the largest job. The key cache has a 60-second TTL, so a revoked key can still authenticate from the cache for up to 60 seconds.
+
+### Signup and credential rotation
+
+**Context.** A caller needs an API key and a webhook secret before its first request, and must be able to replace either one without downtime: after a leak, or as routine. The first version had only seeded callers, and the test receiver had their secrets built in.
+
+**Decision.**
+
+- `POST /signup` creates a caller with the default limits and returns the API key and the webhook secret once. It needs no API key. It's off unless `SIGNUP_ENABLED=true`, which `.env.example` sets for local use, and it answers `404` when it's off.
+- A token bucket in Redis limits each client address: 5 signups at once, and one more every 60 seconds (`SIGNUP_BURST`, `SIGNUP_REFILL_S`). The addresses of one IPv6 `/64` network share a bucket. When Redis can't answer, signup answers `503`.
+- `GET /me` shows the caller's name, limits, and rotation state, and never a key or a secret.
+- `POST /me/api-key/rotate` and `POST /me/webhook-secret/rotate` return a new credential. The one it replaces moves to a "previous" slot and stays valid for `expire_previous_in_s`: 24 hours by default, at most 7 days, and `0` to end it at once. During that overlap the previous key still authenticates, and every callback carries two signatures.
+- Seeded callers (`SEED_API_KEYS`) remain, for the tests, the load caller, and deployments. The test receiver has no built-in secrets: it reads `WEBHOOK_SECRETS` and learns more through `POST /admin/secrets`.
+
+**Why.**
+
+- **Open signup is off by default.** The endpoint lets anyone on the network create a caller, and every caller can spend CPU and send HTTP requests to a URL of its choice. A deployment should decide that on purpose. With the setting off, the endpoint answers `404`.
+- **The signup limit fails closed, and the per-caller limit fails open.** A request with an API key comes from a known caller, and admission and the work slots still bound it when Redis is down, so availability wins there. Signup has no key. Its bucket is the only bound on how fast strangers create callers, so without Redis the safe answer is to create none. The cost is small: only signup stops, and existing callers keep working.
+- **Shown once, stored hashed.** The database holds a SHA-256 hash of the API key, so a copy of the database can't authenticate. Responses that show a credential carry `Cache-Control: no-store`. A key starts with `cb_`, so that a leaked one is recognisable.
+- **One previous slot.** One row per caller with one previous slot per credential is the smallest schema that gives a rotation an overlap. The lookup stays one indexed query on either hash. A table of keys would add a join to every authentication and an expiry job.
+- **Two signatures.** The service can't know when the receiver has switched to the new secret. Signing with both lets the receiver switch at any moment in the overlap without losing a callback. Standard Webhooks defines the form: signatures separated by a space, and a receiver accepts the callback when any one matches. The delivery worker reads the secrets for every attempt, so a rotation also covers callbacks that were queued before it.
+- **A name gets a random suffix.** Two callers can ask for the same name, and the answer never tells a stranger whether a name is in use.
+
+**Trade-offs and alternatives.**
+
+- A second rotation during the overlap replaces the previous slot, so the older credential ends at once. The API documents this. Keeping more than one previous credential isn't built.
+- The key cache could keep an ended key alive, so a rotation deletes the cache entries of the key it replaces and of the key that leaves the previous slot. An entry for a previous key also expires when the key does. Two small windows remain (see [Known gaps](#known-gaps)).
+- The address is the peer of the connection. Behind a load balancer, uvicorn needs `FORWARDED_ALLOW_IPS` set to the balancer's addresses, or every client shares the balancer's bucket.
+- A limit per address slows one stranger down. It doesn't stop many addresses, and there is no global cap, no email verification, and no way for a caller to delete itself or change its limits. See [Not built](#not-built-and-when-it-becomes-worth-building).
+- Alternatives: OAuth 2.0 client credentials (a token endpoint and token lifetimes to run, for the same result here), and keys created only by an operator (safe, but nobody can try the service without one).
 
 ### Idempotency
 
@@ -292,6 +327,39 @@ The Redis client uses a blocking connection pool (64 connections) with a 0.25 s 
 
 The steady load and the time the queue takes to drain are the same within the noise between runs. The spike shows the CPU cost: at 800 requests per second the API's one event loop already runs at about 93% of a core, so about 100 µs more per statement gives `POST /async` a longer tail and lets about 2% fewer sync requests in. Both stay far below any timeout, and nothing is lost. More API processes remove that ceiling (see "Raising the request rate" in the README).
 
+### Autoscaling
+
+**Context.** Refusing excess load keeps the service healthy, but callers still want the work done. Capacity has to follow load, and it has to shrink again without losing work.
+
+**Decision.** The OpenTofu files in [`deploy/`](../deploy) give each of the three ECS services a scaling target and a policy ([`autoscaling.tf`](../deploy/autoscaling.tf)). The files are tested against a mocked provider and have never been applied, so nothing here is measured.
+
+| Service | Scales on | Policy | Default range |
+| --- | --- | --- | --- |
+| `api` | Average CPU (target 60%), and requests per task (target 1,000 a minute) | Two target-tracking policies: out when either asks, in when both agree | 2 to 6 tasks |
+| `compute-worker` | Age of the oldest queued job | Step scaling from two CloudWatch alarms | 1 to 8 tasks |
+| `delivery-worker` | Average CPU (target 50%) | Target tracking | 1 to 4 tasks |
+
+The compute worker adds 1 task when the oldest queued job is 10 s old, 2 tasks at 20 s, and 4 tasks at 30 s, which is where the API starts to refuse. It removes one task after the age stays under 2 s for 10 minutes.
+
+**Why.**
+
+- **Queue age, not CPU, for the compute worker.** Hashing keeps every thread at 100% CPU whether the worker keeps up or is far behind, so CPU can't tell the two apart. The age of the oldest queued job can: it's near 0 when the workers keep up and grows by a second every second when they don't. It's also the number that admission already acts on, and the one that callers feel. The compute worker already exports it as `callbacks.queue.oldest_age`.
+- **Step scaling, not target tracking, for that signal.** Target tracking assumes a metric that moves in proportion to the task count. Queue age is 0 with enough workers, whatever their number.
+- **CPU for the API.** The API hashes for `/sync`, so its CPU follows the sync load. The request count covers cheap requests that arrive faster than CPU shows.
+- **Scale-in stays safe through SIGTERM handling and leases.** ECS sends SIGTERM to the task it removes. A worker then stops claiming, finishes what it holds, and exits. Its stop timeout is the lease plus 15 seconds (75 seconds by default). If a worker is killed anyway, its jobs or callbacks return to the queue when the lease expires. The compute worker's scale-in also removes one task at a time and waits 5 minutes between steps.
+- **Missing data changes nothing.** If the metric stops, neither alarm fires: a broken collector can't add tasks up to the maximum, and it can't remove tasks while the queue may be growing. A separate alarm tells a person after 5 minutes.
+
+**How it combines with backpressure.** A new task takes a minute or more to arrive: the alarm needs up to a minute, and Fargate needs time to pull the image and start the containers. Until then the service protects itself exactly as it does on a laptop. `/async` answers `429` when the oldest queued job is older than 30 s, and `/sync` answers `503` when no slot frees, both with `Retry-After`. Autoscaling changes how much the service can accept. It doesn't replace the refusals. The scale-out threshold (10 s) sits below the refusal threshold (30 s), so capacity is usually on its way before callers are refused.
+
+**The database-connection ceiling.** Every task holds a pool of up to `db_pool_max` connections, and a rolling deployment briefly runs twice the tasks. With the defaults, the worst case is 2 × (6 × 10 + 8 × 5 + 4 × 10) = 280 connections, against a budget of 320: 80% of an estimated 400 for the default instance class. A plan fails when the worst case exceeds the budget. Past that ceiling, the next step is a larger instance or RDS Proxy.
+
+**Trade-offs and alternatives.**
+
+- The thresholds, targets, and ranges are reasoned starting values. No load test in AWS produced them.
+- The compute worker publishes its own scaling signal. With no compute worker there is no metric, so its minimum count is 1, and the files refuse 0.
+- The delivery worker scales on CPU because the service has no metric for the oldest due callback. CPU rises with the number of callbacks sent, and doesn't rise when receivers are slow. A gauge for that age, read by the same step-scaling setup, is the better signal (see [Known gaps](#known-gaps)).
+- One `api` service serves both endpoints, so sync load also scales the capacity for async admission. Separate services are design only.
+
 ### Open-model load testing
 
 **Context.** A load generator that waits for each response before sending the next request slows down exactly when the service does. That hides overload (coordinated omission), and real callers don't wait for each other ([Open versus closed](#references)).
@@ -330,9 +398,9 @@ The steady load and the time the queue takes to drain are the same within the no
 
 ### Safe defaults at startup
 
-**Decision.** Every process refuses to start outside `ENV=dev` while `INPUT_HMAC_KEY` still has its public default. The API refuses to start when a seeded caller's webhook secret can't sign. Every published port in `compose.yaml` binds to `127.0.0.1`.
+**Decision.** Every process refuses to start outside `ENV=dev` while `INPUT_HMAC_KEY` still has its public default. The API refuses to start when a seeded caller's webhook secret can't sign. `POST /signup` is off unless `SIGNUP_ENABLED=true`. Every published port in `compose.yaml` binds to `127.0.0.1`.
 
-**Why.** The default key lets anyone who gets a copy of the database guess inputs offline. A bad secret would fail every callback of that caller, later and silently. A local stack with demo keys shouldn't be reachable from another machine.
+**Why.** The default key lets anyone who gets a copy of the database guess inputs offline. A bad secret would fail every callback of that caller, later and silently. Open signup is a decision for each deployment to make. A local stack with demo keys and open signup shouldn't be reachable from another machine.
 
 **Trade-offs and alternatives.** The check covers one secret and the seeded secrets. Secrets that you add to the database in another way aren't checked.
 
@@ -343,8 +411,9 @@ Each boundary picks consistency or availability when its other side is unreachab
 | Boundary | When partitioned | Else | Why |
 | --- | --- | --- | --- |
 | API ↔ Postgres | Consistency first: answer `503` | Consistency | One primary, transactions. A `202` means the row exists. |
-| API ↔ Redis, authentication | Consistency first: read Postgres | Cached up to 60 s | A revoked key must not pass for long. |
-| API ↔ Redis, rate limit | Availability first: allow | Rate limit is exact | Refusing everyone because a cache is down is worse than briefly not limiting. |
+| API ↔ Redis, authentication | Consistency first: read Postgres | Cached up to 60 s. A rotation deletes the entries of the keys it ends. | A revoked or rotated key must not pass for long. |
+| API ↔ Redis, rate limit per caller | Availability first: allow | Rate limit is exact | Refusing everyone because a cache is down is worse than briefly not limiting. |
+| API ↔ Redis, signup limit | Consistency first: answer `503` | Signup limit is exact | Nothing else bounds how fast strangers create callers. |
 | API ↔ Redis, admission | Queue age: read Postgres. Caller cap: allow | Gauges up to a few seconds old | The queue-delay limit protects the queue, so it has a fallback. The caller cap needs the gauges. |
 | Worker ↔ receiver | Availability first: keep retrying for up to 24 h | At least once | Receivers can duplicate and must deduplicate. |
 | Postgres → Kafka (opt-in, built) | Availability first: the outbox keeps rows while Debezium or Kafka is down, and a fallback claims jobs that stay queued from Postgres | At least once, about 50 ms more latency (measured) | A claim by id skips finished requests, so duplicates are harmless. |
@@ -353,8 +422,8 @@ Each boundary picks consistency or availability when its other side is unreachab
 
 | Failure | Signal | Automatic behavior | What the caller sees |
 | --- | --- | --- | --- |
-| Redis down | `/readyz` returns `503`; Redis errors in logs | Authentication reads Postgres; the rate limit and the caller cap allow everything; admission reads the queue age from Postgres; workers can't publish gauges | Requests succeed, with no `429` from the rate limit or the caller cap. Latency is higher because of the Postgres lookups. `429` for queue delay still works. |
-| Postgres down | `/readyz` returns `503`; pool timeouts | The API answers `503` on both endpoints (cached keys still pass authentication, but the insert fails); workers retry their loops, and their leases expire; nothing is lost | `503` with a problem body. Accepted jobs resume when Postgres returns. |
+| Redis down | `/readyz` returns `503`; Redis errors in logs | Authentication reads Postgres; the per-caller rate limit and the caller cap allow everything; admission reads the queue age from Postgres; workers can't publish gauges; signup is refused; a rotation can't delete cache entries, which matters only after Redis returns | Requests succeed, with no `429` from the rate limit or the caller cap. Latency is higher because of the Postgres lookups. `429` for queue delay still works. `POST /signup` answers `503` with `Retry-After`. |
+| Postgres down | `/readyz` returns `503`; pool timeouts | The API answers `503` on both endpoints (cached keys still pass authentication, but the insert fails), and on signup and rotation; workers retry their loops, and their leases expire; nothing is lost | `503` with a problem body. Accepted jobs resume when Postgres returns. |
 | A callback host down or slow | Attempts with `error_kind` `timeout`, `connect_error`, or `http_5xx`; `retry_scheduled` count grows | Backoff with jitter; the per-host cap limits in-flight attempts; after 24 h the delivery goes `dead` | Other callers: nothing. This caller: its outstanding count grows until `/async` returns `429`. `GET /requests/{id}` shows every attempt. |
 | Compute worker down | Oldest queued age rises; gauges expire after 5 s | Admission reads the queue age from Postgres; jobs stay `queued` and are claimed when a worker returns; the per-caller cap isn't enforced | Accepted jobs wait. `/async` answers `429` once the oldest job passes the delay target. |
 | Debezium or Kafka down (`cdc` transport only) | Jobs stay `queued`; the replication slot lags; no `job_claimed` logs with `source=kafka` | The API keeps accepting and writes outbox rows. After `cdc_fallback_after_s`, the compute worker claims queued jobs from Postgres. When Debezium returns, it publishes the rows it missed, and the worker skips messages for finished jobs. | Jobs run late, by about the fallback delay, and none are lost or duplicated (measured with Debezium stopped). |
@@ -391,8 +460,20 @@ These cases are handled by the built system.
 
 - Empty or oversize body: bytes are counted while reading, so a body over `max_body_bytes` is refused with `413` without being read in full.
 - `iterations` over the cap, `text` or `salt` out of range, or unknown fields: `422` problem with an `errors` list.
-- Missing, unknown, or revoked API key: `401`.
+- Missing, unknown, or revoked API key, or a rotated key after its overlap ended: `401`.
+- A job of more than 100,000 iterations: it costs one rate-limit token per 100,000 iterations, rounded up, and gets `429` if the bucket can't pay.
 - Same `Idempotency-Key` with a different body: `422`. The same body: `202` with the existing id, even while the queue is too slow to take new work.
+
+**Callers and credentials**
+
+- Signup while `SIGNUP_ENABLED` isn't true: `404`.
+- More signups from one client address than its bucket allows: `429` with `Retry-After`.
+- Signup while Redis is unreachable: `503` with `Retry-After`. No caller is created.
+- Two signups that ask for the same name: both succeed, each with its own random suffix.
+- A rotation with `expire_previous_in_s` of `0`: the old credential ends at once, and the service deletes the old key's cache entry.
+- A second rotation during the overlap: the credential from before the first rotation ends at once.
+- A webhook secret rotated while callbacks are queued or retrying: every later attempt carries two signatures until the overlap ends.
+- `GET /me` or a rotation for a caller that was revoked while its key is still cached: `401`.
 
 **Callback URL**
 
@@ -429,9 +510,9 @@ These cases are handled by the built system.
 **Load**
 
 - Spike above capacity: instant `429` or `503` with `Retry-After`, while accepted work stays fast.
-- One noisy caller: bounded by its rate limit and its `max_outstanding`.
+- One noisy caller: bounded by its rate limit, which charges large jobs more, and by its `max_outstanding`.
 - All callbacks failing for one host: backoff with jitter and a per-host cap.
-- Redis down: the rate limit and the caller cap allow requests, admission reads the queue age from Postgres, and authentication reads Postgres.
+- Redis down: the per-caller rate limit and the caller cap allow requests, admission reads the queue age from Postgres, authentication reads Postgres, and signup is refused.
 - A burst of requests: the Redis pool makes commands wait up to 0.25 s for a connection, so the burst alone doesn't switch the rate limit off.
 - Compute worker down: admission reads the queue age from Postgres and answers `429` once the oldest job passes the delay target.
 - Postgres down: `503` on both endpoints.
@@ -441,13 +522,18 @@ These cases are handled by the built system.
 - While the compute worker is down, the gauges expire and the per-caller cap isn't enforced. Admission still reads the queue age from Postgres, but it costs one query per request.
 - A flood of unknown API keys reaches Postgres before any rate limit applies. The service doesn't cache a failed lookup, and the rate limit needs a valid key.
 - A revoked key keeps working for up to 60 seconds, because of the key cache in Redis.
+- A key that a rotation ended can keep working for up to 60 seconds in two small windows. A rotation deletes the cache entries of the keys it ends, but the delete is best effort: if Redis can't be reached at that moment, the entry stays until it expires. And a request with the old key that read Postgres a moment before the rotation can write its cache entry a moment after the delete. Both matter only when the overlap is shorter than the cache lifetime, as with `expire_previous_in_s` of `0` or a second rotation.
+- Signup has a limit per client address and no global cap, and no email verification. The address is the peer of the connection. The AWS deployment files set `FORWARDED_ALLOW_IPS` so that uvicorn trusts the load balancer's `X-Forwarded-For` header; that is safe there because only the load balancer can reach the API tasks.
+- There is no endpoint to delete a caller, and no operator endpoint to list or revoke callers. Revoking means setting `revoked_at` in the database.
+- The slot counter for `/sync` is per API process. With several API processes on one machine, set `WORK_THREADS` to the core count divided by the number of processes.
+- The delivery worker exports no metric for the oldest due callback, so the AWS deployment files scale it on CPU, which doesn't rise when receivers are slow.
+- The AWS deployment files are tested against a mocked provider and have never been applied to a real account. Their scaling thresholds are reasoned, not measured.
 - The per-host cap in `claim_deliveries` is approximate when several delivery workers claim at the same time.
 - If Postgres invalidates the replication slot at the WAL cap (`max_slot_wal_keep_size`), you must drop the slot by hand before Debezium takes a new snapshot. Until then, jobs run through the fallback only (`cdc` transport).
 - Debezium keeps its offsets in a file on a Docker volume, and the local Kafka has one node (`cdc` transport).
-- Webhook secrets can't rotate without downtime, and there is no endpoint to change them.
 - `text` remains in the write-ahead log and in backups after it is cleared, and a queued job holds it.
 - There is no per-host circuit breaker. A dead host costs one attempt per retry, and the per-host cap bounds how many run at once.
-- The schema has no migration tooling and no retention job, except for the outbox. Old rows stay.
+- There is no retention job, except for the outbox. Old rows stay.
 - The `type` URIs in problem responses don't resolve.
 
 ## Standards followed
@@ -457,7 +543,8 @@ These cases are handled by the built system.
 | Standard | Where it's used |
 | --- | --- |
 | [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) (HTTP semantics) | Status codes, `Retry-After`, `Location`, conditional requests |
-| [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) (HTTP caching) | `ETag`, `If-None-Match`, `Cache-Control` on `GET /requests/{id}` |
+| [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) (HTTP caching) | `ETag`, `If-None-Match`, `Cache-Control` on `GET /requests/{id}`; `Cache-Control: no-store` on every response that shows a key or a secret |
+| [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750) (bearer tokens) | `Authorization: Bearer <api key>`, and `WWW-Authenticate: Bearer` on a `401` |
 | [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585) | `429 Too Many Requests` |
 | [RFC 8288](https://www.rfc-editor.org/rfc/rfc8288) (web linking) | `Link: rel="next"` on `GET /requests` |
 | [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) (problem details) | All error responses and the error in failed callbacks |
@@ -469,7 +556,7 @@ These cases are handled by the built system.
 | [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648) (base64) | Signature encoding |
 | [RFC 6890](https://www.rfc-editor.org/rfc/rfc6890) (special-purpose addresses) | SSRF address check |
 | [RFC 6066](https://www.rfc-editor.org/rfc/rfc6066) (TLS extensions, SNI) | Host name kept for TLS when connecting to the checked IP |
-| [Standard Webhooks](https://www.standardwebhooks.com) (community specification) | Callback headers and signature |
+| [Standard Webhooks](https://www.standardwebhooks.com) (community specification) | Callback headers and signature, the `whsec_` secret format, and two space-separated signatures during a secret rotation |
 | [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) (community specification) | Generated API description |
 | [Idempotency-Key header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) (IETF **draft**) | `POST /async` |
 | [OWASP API Security Top 10 2023](https://owasp.org/API-Security/editions/2023/en/0x11-t10/) (API4 resource consumption, API7 server-side request forgery) and [CWE-918](https://cwe.mitre.org/data/definitions/918.html) | Admission, limits, SSRF guard |
@@ -477,22 +564,37 @@ These cases are handled by the built system.
 | [C4 model](https://c4model.com) | Context and container diagrams. C4 is a convention, not an ISO standard. |
 | [W3C Trace Context](https://www.w3.org/TR/trace-context/) | `traceparent` saved on the request row and sent on callbacks (opt-in) |
 | [OpenTelemetry](https://opentelemetry.io) (OTLP/HTTP) | Traces and metrics (opt-in) |
+| SPDX (ISO/IEC 5962) | The software bill of materials that CI attaches to every run |
 
 ## Not built, and when it becomes worth building
 
-The outbox and CDC transport and OpenTelemetry are built, and both are opt-in. Everything below is not built.
+Built since the first version, and no longer in this table: signup, `GET /me`, and rotation of the API key and the webhook secret; migrations; the curl client scripts. The outbox and CDC transport and OpenTelemetry are built, and both are opt-in. The AWS deployment exists as OpenTofu files that are tested against a mocked provider and have never been applied.
+
+Everything below is not built.
 
 | Item | Build it when |
 | --- | --- |
-| AWS deployment (ECS Fargate, separate sync and async API services, RDS Multi-AZ, MSK, ElastiCache, ALB with WAF, Smokescreen, autoscaling on oldest job age) | You run it for real callers. See [ARCHITECTURE.md](ARCHITECTURE.md#production-deployment-designed). |
+| Deleting a caller | Callers leave, or the law requires that you erase their data. |
+| Operator endpoints to list and revoke callers | More than one person operates the service, or revoking by SQL is too slow in an incident. |
+| Email verification at signup | You need to reach a caller, or to tie a caller to a person. |
+| A global cap on signups | Open signup runs on the internet, where a limit per address doesn't stop many addresses. |
+| More than one previous credential | Callers rotate more often than their overlap lasts. |
+| Callers changing their own limits | Limits become a product feature, with plans or billing behind them. |
+| Scoped keys, or OAuth 2.0 client credentials | One caller needs keys with different rights, or short-lived tokens. |
+| Separate sync and async API services | A storm of `/sync` requests slows `/async` admission or fails health checks. |
+| MSK and Debezium in the deployment | The symptoms in [the queue decision](#postgres-as-store-and-queue-and-when-to-move-to-a-broker) appear in production. The transport itself is built. |
+| A WAF in front of the load balancer | The API faces the open internet. It also bounds the flood of unknown API keys. |
+| An egress proxy, such as Smokescreen | You want a second wall behind the in-app address check, and no direct route out for delivery workers. |
+| RDS Proxy | The task counts you need exceed the database's connection budget. |
+| A metric for the oldest due callback | The delivery worker must scale on backlog and not on CPU. |
 | Per-host circuit breaker | A few dead hosts waste a noticeable share of delivery capacity, even with the per-host cap. |
 | Table partitioning for retention | Old `requests` and `delivery_attempts` rows slow queries or vacuum. Drop whole partitions instead of deleting rows. |
 | Registered webhook endpoints | Callers want many event types or several subscribers, or you need to verify that a caller owns its endpoint. |
-| Key self-service | Outside customers sign up themselves. Hashed keys with scopes, or OAuth 2.0 client credentials. |
-| Secret rotation (current and previous secret) | You need to change a caller's secret without downtime. |
 | Multi-region | The service level must survive the loss of a region, or data must stay in one region. |
 | Strict per-key ordering | Receivers apply changes in sequence, such as a ledger. |
-| CLI client | People call the API by hand often enough that `curl` is the bottleneck. |
+| A larger CLI client | People call the API by hand often enough that the curl scripts in `client/` are the bottleneck. |
+
+For the design-only parts of the deployment in a diagram, see [Production deployment](ARCHITECTURE.md#production-deployment).
 
 ## References
 
@@ -528,5 +630,6 @@ Systems
 - [Debezium](https://debezium.io) and [Apache Kafka](https://kafka.apache.org)
 - [OpenTelemetry](https://opentelemetry.io)
 - [Smokescreen](https://github.com/stripe/smokescreen)
-- [pg-schema-diff](https://github.com/stripe/pg-schema-diff)
-- [sqlc-gen-python](https://github.com/sqlc-dev/sqlc-gen-python)
+- [dbmate](https://github.com/amacneil/dbmate) and [pg-schema-diff](https://github.com/stripe/pg-schema-diff)
+- [sqlc](https://sqlc.dev/) and [sqlc-gen-python](https://github.com/sqlc-dev/sqlc-gen-python)
+- [OpenTofu](https://opentofu.org)

@@ -104,9 +104,13 @@ locals {
   common_environment = {
     # Anything but "dev" turns the safety checks on: no default HMAC key, and
     # callbacks only to public addresses on port 443.
-    ENV                  = "prod"
-    JOB_TRANSPORT        = "pg"
-    SIGNUP_ENABLED       = tostring(var.signup_enabled)
+    ENV            = "prod"
+    JOB_TRANSPORT  = "pg"
+    SIGNUP_ENABLED = tostring(var.signup_enabled)
+    # Only the load balancer can reach the API tasks (see the security
+    # groups), so uvicorn may trust its X-Forwarded-For header. Without this,
+    # every client would share the load balancer's signup bucket.
+    FORWARDED_ALLOW_IPS  = "*"
     QUEUE_DELAY_TARGET_S = tostring(var.queue_delay_target_s)
     JOB_LEASE_S          = tostring(var.job_lease_s)
     DELIVERY_LEASE_S     = tostring(var.delivery_lease_s)

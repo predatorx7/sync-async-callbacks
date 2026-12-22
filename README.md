@@ -27,19 +27,27 @@ your input, with an iteration count that sets how expensive it is.
 
 ## Contents
 
+The core service:
+
 - [How it works](#how-it-works)
 - [Run it locally](#run-it-locally)
+- [Try it by hand](#try-it-by-hand), with the [endpoints](#endpoints)
 - [Run the load generator](#run-the-load-generator), with [results](#results)
+- [Key design decisions](#key-design-decisions)
+
+Optional, and not needed to run or judge the core:
+
 - [Opt-in features](#opt-in-features)
   - [Jobs through Debezium and Kafka](#jobs-through-debezium-and-kafka)
   - [Traces and metrics](#traces-and-metrics)
   - [Process pool for the hashing](#process-pool-for-the-hashing)
 - [Raising the request rate](#raising-the-request-rate)
-- [Command-line client](#command-line-client)
 - [Deploy to AWS](#deploy-to-aws)
-- [Key design decisions](#key-design-decisions)
-- [Repository layout](#repository-layout)
 - [Development](#development)
+
+Reference:
+
+- [Repository layout](#repository-layout)
 - [Limits](#limits)
 
 ## How it works
@@ -62,6 +70,8 @@ flowchart LR
 - A callback is delivered at least once. Failed attempts are retried with
   randomized exponential backoff for up to 24 hours, then parked as `dead`
   until you re-send them.
+- A caller has an API key and a webhook secret. You get both from
+  `POST /signup`, and you can rotate each one without downtime.
 
 For diagrams of every flow, see [the architecture](docs/ARCHITECTURE.md). For
 the reasoning behind each decision, see [the design](docs/DESIGN.md).
@@ -70,7 +80,8 @@ the reasoning behind each decision, see [the design](docs/DESIGN.md).
 
 You need Docker. For the load tests, you also need
 [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/) and Python 3.9 or
-later.
+later. [REVIEWER.md](REVIEWER.md) has the same steps with more detail and a
+troubleshooting list.
 
 1. Start everything:
 
@@ -79,7 +90,8 @@ later.
    ```
 
    This starts Postgres, Redis, the API on port 8000, both workers, and a
-   callback receiver on port 9000 that stands in for your own server.
+   callback receiver on port 9000 that stands in for your own server. A
+   one-shot `migrate` container applies the database migrations first.
 
 1. Walk through the API:
 
@@ -87,36 +99,51 @@ later.
    make demo
    ```
 
-   The script sends a sync request and an async request, shows the delivery
-   trace, and shows two callback URLs that the service refuses.
+   The script signs up a new caller, sends a sync request and an async
+   request, shows the delivery trace and the signed callback, and shows two
+   callback URLs that the service refuses.
 
 1. Browse the API reference at <http://localhost:8000/docs>.
 
 To stop everything and delete the data, run `make down`.
 
-### Try it by hand
+## Try it by hand
+
+`client/` holds one small script per endpoint. Each one is a single `curl`
+call, so it also documents the request. The scripts need `curl` and `jq`.
 
 ```sh
-curl -s localhost:8000/async \
-  -H "Authorization: Bearer demo-key-1" \
-  -H "Content-Type: application/json" \
-  -d '{"text": "hello world", "salt": "demo-salt", "iterations": 100000,
-       "callback_url": "http://receiver:9000/cb"}'
+client/signup.sh            # creates a caller and writes client/.env
+client/sync.sh              # the result comes back in the response
+client/async.sh             # prints the request id
+client/get.sh <id>          # the request and its callback attempts
+client/list.sh async
+client/me.sh                # your limits and the state of your credentials
 ```
+
+`client/signup.sh` calls `POST /signup`, which needs no API key. It writes
+the new API key and webhook secret to `client/.env`, and gives the secret to
+the local receiver so that the receiver can verify your callbacks. The other
+scripts read `client/.env`.
+
+`client/async.sh` answers like this:
 
 ```json
 {"id": "01a29a6c-cc3a-74ed-a7ab-e9eb9e286546", "mode": "async", "status": "queued", "created_at": "2026-12-21T21:05:51.162218Z"}
 ```
 
-Then follow the request through to its callback:
+`client/get.sh` with that ID shows the result, the delivery status, and one
+entry for every callback attempt.
+
+Three more scripts cover the rest of the API:
 
 ```sh
-curl -s localhost:8000/requests/01a29a6c-cc3a-74ed-a7ab-e9eb9e286546 \
-  -H "Authorization: Bearer demo-key-1"
+client/redeliver.sh <id>    # re-sends a callback that ended up dead
+client/rotate-key.sh        # new API key; the old one works for 24 more hours
+client/rotate-secret.sh     # new webhook secret; callbacks carry two signatures for 24 hours
 ```
 
-The response includes the result, the delivery status, and one entry for
-every callback attempt.
+### Endpoints
 
 | Endpoint | What it does |
 | --- | --- |
@@ -125,10 +152,26 @@ every callback attempt.
 | `GET /requests?mode=sync\|async` | Lists your recent requests, newest first. |
 | `GET /requests/{id}` | Shows one request, its result, and its delivery trace. |
 | `POST /requests/{id}/redeliver` | Re-sends a callback that ended up `dead`. |
-| `GET /healthz`, `GET /readyz` | Liveness and readiness. |
+| `POST /signup` | Creates a caller and returns its API key and webhook secret, once. Needs no API key. Answers `404` unless `SIGNUP_ENABLED=true`. |
+| `GET /me` | Shows your name, your limits, and until when a rotated key or secret stays valid. Never shows a key or a secret. |
+| `POST /me/api-key/rotate` | Returns a new API key. The old key keeps working for an overlap period, 24 hours by default. |
+| `POST /me/webhook-secret/rotate` | Returns a new webhook secret. During the overlap, each callback carries a signature for the new secret and one for the old. |
+| `GET /healthz`, `GET /readyz` | Liveness and readiness. No API key. |
 
-Three callers are created at startup from `.env.example`: `demo-key-1`,
-`demo-key-2`, and `load-key`, which has a high rate limit for load tests.
+Every endpoint except `POST /signup` and the two health checks needs
+`Authorization: Bearer <api key>`.
+
+Where callers come from:
+
+- **Signup.** `.env.example` sets `SIGNUP_ENABLED=true` for local use. The
+  setting is off by default, because the endpoint lets anyone create a
+  caller. One client address gets 5 signups at once and one more every 60
+  seconds.
+- **Seeding.** The API also creates the callers listed in `SEED_API_KEYS` at
+  startup. The tests, the load generator (`load-key`, with a high rate
+  limit), and the AWS deployment use seeded callers. The local receiver
+  starts with the secret of the `load` caller only, which is why the steps
+  above sign up instead of using a seeded key.
 
 ## Run the load generator
 
@@ -150,7 +193,7 @@ never arrived. For other scenarios and options, see
 ### Results
 
 Measured on one 12-core laptop that ran the load generator, the service, and
-the receiver together, with 100,000 iterations per job (about 28 ms of CPU).
+the receiver together, with 100,000 iterations per job (about 26 ms of CPU).
 At that cost, the compute worker peaked at about 360 jobs per second.
 
 | Test | Sent | Accepted | Refused on purpose | Errors | Result |
@@ -167,20 +210,70 @@ What the spike rows show:
   at more than twice the capacity.
 - **Async uses the queue as a buffer.** The service keeps accepting until the
   oldest queued job is 30 seconds old, then answers `429`. That bounds how
-  late a callback can be, which is why the p99 sits just above 30 seconds.
+  late a callback can be, which is why the p99 sits a little above 30
+  seconds.
 - **Nothing crashes and nothing is lost.** Every accepted async request
   produced exactly one callback.
+
+These rows were measured before the typed query layer (sqlc) replaced the
+first database code. With it, the steady rows don't change, and the spike
+accepts about 2% fewer sync requests. [Limits](#limits) has the numbers.
 
 In a separate test, the receiver answered `503` to everything while 501
 requests were accepted. After it recovered, 487 callbacks arrived within 45
 seconds, and the rest followed as their backoff timers ran out.
 
+## Key design decisions
+
+Each of these is explained, with the alternatives, in
+[the design document](docs/DESIGN.md).
+
+- **Postgres is the store and the queue.** A request and its job are one row,
+  so a `202` never points at a job that doesn't exist. The cost is a ceiling
+  on throughput; the design document says where that ceiling is and why the
+  outbox transport is opt-in.
+- **Delivery is at least once, never exactly once.** HTTP can't do better.
+  Every callback carries a stable `webhook-id`, so a receiver can drop
+  duplicates.
+- **Only failures that can heal are retried.** Timeouts, `5xx`, `408`, and
+  `429` are retried. Other `4xx` responses and redirects are final, so the
+  service can't be used to hammer someone else's server.
+- **The callback URL is checked on every attempt.** The service resolves the
+  host, refuses private and reserved addresses, and connects to the exact
+  address it checked. That closes the window for DNS rebinding.
+- **Each caller has its own signing secret.** Callbacks follow the
+  [Standard Webhooks](https://www.standardwebhooks.com/) format, with a fresh
+  timestamp on every attempt.
+- **Callers serve themselves, and rotate without downtime.** Signup returns
+  the key and the secret once, and the service stores only a hash of the key.
+  A rotation keeps the previous key or secret valid for an overlap period.
+  Open signup is off unless a deployment turns it on, and its limit per
+  client address fails closed.
+- **Overload is refused early and fairly.** A rate limit per caller that
+  charges a job by its size (one token per 100,000 iterations), a short
+  wait for `/sync`, a queue-delay limit for `/async`, and a per-caller cap on
+  unfinished work. Every refusal carries `Retry-After`.
+- **Authentication never fails open.** If Redis is down, key lookups fall back
+  to Postgres. The per-caller rate limit fails open, and the signup limit
+  fails closed.
+- **Every SQL statement is checked before it runs.** The statements live in
+  `.sql` files, and sqlc generates typed Python for them. That costs some
+  CPU per statement, which [Limits](#limits) quantifies.
+- **Errors use one format.** Every error is an
+  [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document.
+
+---
+
+**Everything from here to [Repository layout](#repository-layout) is
+optional.** The core service above runs, and can be judged, without any of it.
+
 ## Opt-in features
 
-Three features are built and tested, but off until you turn them on. The
-default start stays small: five containers, one database, one command. Each
-feature below adds moving parts that cost memory, start-up time, or latency,
-and each one pays for itself only under certain conditions.
+_Optional._ Three features are built and tested, but off until you turn them
+on. The default start stays small: the API, two workers, Postgres, Redis, and
+the test receiver, from one command. Each feature below adds moving parts
+that cost memory, start-up time, or latency, and each one pays for itself
+only under certain conditions.
 
 | Feature | Turn it on with | Turn it on when |
 | --- | --- | --- |
@@ -311,7 +404,7 @@ the lock. For this hash, threads are the better choice.
 
 ## Raising the request rate
 
-The hashing sets the limit. One job at 100,000 iterations uses about 26 ms of
+_Optional tuning._ The hashing sets the limit. One job at 100,000 iterations uses about 26 ms of
 one CPU core, so 12 cores can finish at most about 470 jobs per second. The
 tests above reached about 340, because the load generator, the receiver,
 Postgres, and Redis share the same cores.
@@ -332,12 +425,15 @@ Ways to go faster, cheapest first:
 
 1. **Run the load generator on another machine.** It competes with the
    hashing for the same cores.
-1. **Run more API processes** (`uvicorn --workers 4`) once the work is cheap.
-   Each process has its own database pool, so lower `DB_POOL_MAX` or put a
-   connection pooler in front of Postgres. Each process also has its own
-   hashing threads, so set `WORK_THREADS` to the core count divided by the
-   number of processes. Four processes with the default
-   pool size ran into the Postgres limit of 100 connections in this test.
+1. **Run more API processes** once the work is cheap: add `--workers 4` to
+   the `uvicorn` command of the `api` service in `compose.yaml`. Each process
+   has its own database pool, so lower `DB_POOL_MAX` or put a connection
+   pooler in front of Postgres. Four processes with the default pool size ran
+   into the Postgres limit of 100 connections in this test. Each process also
+   has its own hashing threads and its own counter of free `/sync` slots, so
+   set `WORK_THREADS` to the core count divided by the number of processes.
+   Otherwise the processes together start more hashing threads than the
+   machine has cores.
 1. **Run more compute workers.** They keep no state, and the queue hands each
    job to one worker only, so another container or another machine adds its
    cores directly.
@@ -348,101 +444,53 @@ Accepting `/async` requests faster than the workers finish them doesn't help.
 The queue grows until the oldest job is 30 seconds old, and then the service
 refuses new work on purpose.
 
-## Command-line client
-
-`client/` holds one small script per endpoint. Each one is a single `curl`
-call, so it also documents the request. The scripts need `curl` and `jq`.
-
-```sh
-cp client/.env.example client/.env
-client/sync.sh
-client/async.sh             # prints the request id
-client/get.sh <id>          # the request and its callback attempts
-client/list.sh async
-client/redeliver.sh <id>
-```
-
 ## Deploy to AWS
 
-The `deploy/` directory holds OpenTofu files for a production-shaped
-deployment: three autoscaled services on ECS Fargate behind an Application
-Load Balancer, RDS for PostgreSQL 18 (Multi-AZ), ElastiCache for Valkey,
-Secrets Manager, and CloudWatch. The compute worker scales on the age of the
-oldest queued job, not on CPU.
+_Optional._ The `deploy/` directory holds OpenTofu files for a
+production-shaped deployment: three autoscaled services on ECS Fargate behind
+an Application Load Balancer, RDS for PostgreSQL 18 (Multi-AZ), ElastiCache
+for Valkey, Secrets Manager, and CloudWatch. The compute worker scales on the
+age of the oldest queued job, not on CPU. Signup is off there unless you set
+`signup_enabled`, and OpenTofu generates the credentials of the seeded
+callers.
 
 **The files are validated and tested against a mocked AWS provider, and have
 never been applied to a real account.** `make deploy-check` runs those checks
-without credentials. See [the deployment guide](deploy/README.md) for the
-design, the cost breakdown, and the list of what will most likely need a
-change on the first apply.
-
-## Key design decisions
-
-Each of these is explained, with the alternatives, in
-[the design document](docs/DESIGN.md).
-
-- **Postgres is the store and the queue.** A request and its job commit in one
-  transaction, so a `202` never points at a job that doesn't exist. The cost
-  is a ceiling on throughput; the design document says where that ceiling is
-  and why the outbox transport is opt-in.
-- **Delivery is at least once, never exactly once.** HTTP can't do better.
-  Every callback carries a stable `webhook-id`, so a receiver can drop
-  duplicates.
-- **Only failures that can heal are retried.** Timeouts, `5xx`, `408`, and
-  `429` are retried. Other `4xx` responses and redirects are final, so the
-  service can't be used to hammer someone else's server.
-- **The callback URL is checked on every attempt.** The service resolves the
-  host, refuses private and reserved addresses, and connects to the exact
-  address it checked. That closes the window for DNS rebinding.
-- **Each caller has its own signing secret.** Callbacks follow the
-  [Standard Webhooks](https://www.standardwebhooks.com/) format, with a fresh
-  timestamp on every attempt.
-- **Overload is refused early and fairly.** A rate limit per caller that
-  charges a job by its size (one token per 100,000 iterations), a short
-  wait for `/sync`, a queue-delay limit for `/async`, and a per-caller cap on
-  unfinished work. Every refusal carries `Retry-After`.
-- **Authentication never fails open.** If Redis is down, key lookups fall back
-  to Postgres. Only the rate limit fails open.
-- **Errors use one format.** Every error is an
-  [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document.
-
-## Repository layout
-
-```text
-service/
-  db/                 ddl.sql (schema) and functions.sql (queue steps)
-    migrations/       what dbmate applies to a database
-    queries/          every SQL statement the service runs, one file per area
-  sqlc.yaml           how sqlc turns db/queries into typed Python
-  src/callbacks/
-    api/              HTTP endpoints, auth, rate limit, admission, errors
-    core/             the work function, settings, database engine, URL guard, signing, backoff
-    queries/          generated by sqlc from db/queries; don't edit it by hand
-    workers/          compute worker (Postgres and Kafka), delivery worker, gauges
-  tests/
-client/               one curl script per endpoint
-load/                 k6 scenarios, callback receiver, report script
-deploy/               OpenTofu files for an autoscaled AWS deployment (tested with mocks, never applied)
-cdc/                  Debezium configuration for the optional transport
-observability/        Grafana dashboard for the optional telemetry
-docs/                 architecture, design, and how AI tools were used
-api/openapi.json      generated from the code; CI fails if it's stale
-```
+without credentials, and so does CI. See
+[the deployment guide](deploy/README.md) for the design, the cost breakdown,
+and the list of what will most likely need a change on the first apply.
 
 ## Development
 
-```sh
-make check    # lint, format check, type check
-make test     # tests; needs Postgres and Redis from `make up`
-make openapi  # regenerate api/openapi.json
-make sqlc     # regenerate the query code after you edit a query or the schema
-```
+_Optional._ You need this section only to change the code. The commands run
+on your machine and need [uv](https://docs.astral.sh/uv/).
 
-CI also attaches an SPDX software bill of materials to every run.
+```sh
+make check         # lint, format check, type check
+make test          # tests; needs Postgres and Redis from `make up`
+make openapi       # regenerate api/openapi.json
+make sqlc          # regenerate the query code after you edit a query or the schema
+make sqlc-check    # fail when a query doesn't compile or the query code is stale
+make migration name=<name>   # write a migration from an edit to the declared schema
+make migrate       # apply the migrations that the local database doesn't have
+make schema-check  # fail when the migrations and the declared schema differ
+make deploy-check  # validate and test the OpenTofu files; needs OpenTofu, no AWS account
+make logs          # follow the logs of the API and the workers
+```
 
 Stop the two worker containers before you run the tests
 (`docker compose stop compute-worker delivery-worker`). The tests run their
-own workers against the same database.
+own workers against the same database. `make up` starts them again.
+
+CI runs three jobs. The first runs the lint, format, and type checks,
+`sqlc diff`, the schema drift check, the migrations, the tests, and a check
+that `api/openapi.json` is current. The second attaches an SPDX software bill
+of materials to the run. The third validates and tests the deployment files.
+
+The tests are few on purpose. Each one covers a behavior that would hurt if
+it broke: the queue's claim SQL, the delivery flow and its retries, the URL
+guard, signing, signup and rotation, the rate limit, and what the code does
+when the database is unreachable.
 
 ### SQL queries
 
@@ -470,7 +518,7 @@ To add or change a query:
 1. Commit the query file and the generated code together.
 
 `make sqlc-check` fails when a query doesn't compile or the generated code is
-stale, and CI runs it. Both commands need `sqlc` 1.31.1 on your `PATH`
+stale, and CI runs the same check. Both commands need `sqlc` 1.31.1 on your `PATH`
 (`go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1`). `sqlc.yaml` pins the
 Python plugin, `sqlc-gen-python` 1.3.0, by its checksum. After you change the
 schema, run `make sqlc` too: a query that the change breaks fails there.
@@ -479,8 +527,10 @@ schema, run `make sqlc` too: a query that the change breaks fails there.
 
 `service/db/ddl.sql` and `service/db/functions.sql` are the declared schema.
 A database gets the schema from the migrations in `service/db/migrations/`,
-which the `migrate` service applies with [dbmate](https://github.com/amacneil/dbmate)
-each time you run `make up`.
+which the one-shot `migrate` container applies with
+[dbmate](https://github.com/amacneil/dbmate) each time you run `make up`.
+There are two migrations so far: the initial schema, and the columns for
+credential rotation.
 
 To change the schema:
 
@@ -497,21 +547,55 @@ and CI runs it. These commands need `dbmate` 2.39.0 and `pg-schema-diff`
 1.0.10 on your `PATH`, and the stack running. pg-schema-diff doesn't compare
 publications, so write a change to `outbox_pub` by hand.
 
+## Repository layout
+
+```text
+service/
+  db/                 ddl.sql (schema) and functions.sql (queue steps)
+    migrations/       what dbmate applies to a database
+    queries/          every SQL statement the service runs, one file per area
+  sqlc.yaml           how sqlc turns db/queries into typed Python
+  scripts/            schema.sh (migration and drift check), export_openapi.py
+  src/callbacks/
+    api/              HTTP endpoints, auth, signup and rotation, rate limit, admission, errors
+    core/             the work function, settings, database engine, URL guard, signing, backoff
+    queries/          generated by sqlc from db/queries; don't edit it by hand
+    workers/          compute worker (Postgres and Kafka), delivery worker, gauges
+  tests/
+client/               one curl script per endpoint, starting with signup.sh
+scripts/demo.sh       the walk-through that `make demo` runs
+load/                 k6 scenarios, callback receiver, report script
+deploy/               OpenTofu files for an autoscaled AWS deployment (tested with mocks, never applied)
+cdc/                  Debezium configuration for the optional transport
+observability/        Grafana dashboard for the optional telemetry
+docs/                 architecture, design, and how AI tools were used
+api/openapi.json      generated from the code; CI fails if it's stale
+```
+
 ## Limits
 
 - The load numbers come from one laptop that also ran the load generator.
   They show behavior under overload, not the capacity of a production setup.
 - The typed query code costs some speed under overload. sqlc's Python plugin
-  runs every statement through SQLAlchemy, which adds about 0.1 ms of CPU to
-  each one. The SQL itself is unchanged. At a steady 300 requests per second
-  nothing changes. In the 800-per-second spike, about 2% fewer sync requests
-  are accepted, and the slowest 5% of `POST /async` answers take 56 to 249 ms
-  where they took about 30 ms. More API processes recover it. See
-  [the persistence decision](docs/DESIGN.md) for the measurements.
+  runs every statement through a SQLAlchemy engine, and a statement then
+  costs about 150 µs of client CPU where psycopg alone needs about 60 µs.
+  The SQL itself is unchanged. At a steady 300 requests per second nothing
+  changes. In the 800-per-second spike, about 2% fewer sync requests are
+  accepted, and the p95 of the `POST /async` response time is 56 to 249 ms
+  where it was 26 to 36 ms. Errors, missing callbacks, and duplicates are 0
+  before and after. More API processes recover the difference. See
+  [the persistence decision](docs/DESIGN.md#raw-sql-and-sql-functions-not-an-orm)
+  for the measurements.
 - Retention isn't built: finished requests stay in the database.
 - A request with an unknown API key costs one database lookup before any rate
   limit applies. A production setup puts a per-address limit in front.
 - A revoked API key keeps working for up to 60 seconds, until its cache entry
-  expires.
-- For everything else that's designed but not built, see the roadmap in
-  [the design document](docs/DESIGN.md).
+  expires. A key that a rotation ended can do the same in two rare cases,
+  which [the known gaps](docs/DESIGN.md#known-gaps) describe.
+- Signup has a limit per client address and no global cap, no email
+  verification, and no way to delete a caller.
+- The delivery worker has no metric for the oldest due callback, so the AWS
+  deployment scales it on CPU.
+- The AWS deployment files have never been applied to a real account.
+- For everything else that's designed but not built, see
+  [the roadmap in the design document](docs/DESIGN.md#not-built-and-when-it-becomes-worth-building).

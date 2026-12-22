@@ -3,9 +3,10 @@
 For the architecture diagrams and the design reasoning, see the
 [documentation index in the README](README.md#start-here).
 
-This page takes you from a fresh clone to a working system, a load test, and
-the optional modes. To run and try the service you need Docker, git, make,
-bash, curl, and python3.
+This page takes you from a fresh clone to a working system and a load test.
+The optional modes come last. To run and try the service you need Docker,
+git, make, bash, curl, and python3. The scripts for trying it by hand also
+need `jq`, and the load test needs `k6`.
 
 ## Before you start
 
@@ -27,9 +28,15 @@ make demo
 Redis, and a test receiver for callbacks. A one-shot container applies the
 database migrations first. The first run takes a few minutes.
 
-`make demo` sends one sync request and one async request, shows the delivery
-record and the signed callback that the receiver got, and shows two callback
-URLs that the service refuses.
+`make demo` walks through the API in seven numbered steps:
+
+- Step 0 signs up a new caller with `POST /signup` and shows its record. The
+  API key and the webhook secret stay hidden. The script gives the secret to
+  the receiver, so that the receiver can verify the callback.
+- Steps 1 to 4 send one sync request and one async request, then show the
+  delivery record and the signed callback that the receiver got.
+- Steps 5 and 6 show two callback URLs that the service refuses: one at
+  admission, and one at delivery.
 
 The API reference is at <http://localhost:8000/docs>. That page loads its
 script from the internet.
@@ -37,12 +44,33 @@ script from the internet.
 ## Try it by hand
 
 ```sh
-cp client/.env.example client/.env
+client/signup.sh           # creates a caller of your own and writes client/.env
 client/sync.sh             # the result comes back in the response
 client/async.sh            # prints a request id
 client/get.sh <id>         # the request and its callback attempts
 client/list.sh async
+client/me.sh               # your limits and the state of your credentials
 ```
+
+Run `client/signup.sh` first. It calls `POST /signup`, writes the new API key
+and webhook secret to `client/.env`, and gives the secret to the local
+receiver. The other scripts read that file. To replace the caller, run
+`client/signup.sh --force`.
+
+To see a rotation, run these in order:
+
+```sh
+client/rotate-secret.sh    # new webhook secret, written to client/.env
+client/async.sh
+sleep 2; tail -n 1 load/results/callbacks.jsonl
+client/rotate-key.sh       # new API key, written to client/.env
+client/me.sh               # shows until when the old key and secret stay valid
+```
+
+The last line of `callbacks.jsonl` has `"signatures": 2` and
+`"signature_ok": true`: during the overlap, 24 hours by default, each
+callback carries a signature for the new secret and one for the old. The
+receiver knows only the old secret here, and that's enough.
 
 Each script is one `curl` call. The scripts need `jq`. Recent macOS versions
 include it. If yours doesn't, run `brew install jq`.
@@ -60,6 +88,8 @@ make load-spike    # a spike far above capacity, then a report
 The report prints the totals, the accepted and refused counts, the sync
 latency percentiles, and the time-to-callback percentiles. Close other heavy
 programs first, because the load generator and the service share your CPU.
+The load test uses the seeded caller `load-key`, which has a high rate limit,
+so it needs no signup. To print the last report again, run `make report`.
 
 To change the load, set variables on the command line:
 
@@ -68,6 +98,9 @@ make load RATE=100 DURATION=60s ITERATIONS=50000
 ```
 
 ## Optional modes
+
+Nothing in this section, or in the sections after it, is needed to run or
+judge the core service.
 
 Move jobs through Debezium and Kafka, not the Postgres queue:
 
@@ -106,6 +139,12 @@ make test
 Stop the two workers first, because the tests run their own workers against
 the same database. `make up` starts them again.
 
+`make check` and `make test` don't need the tools that generate code. The
+checks for generated code do: `make sqlc-check` needs `sqlc`, and
+`make schema-check` needs `dbmate` and `pg-schema-diff`. The
+[development section of the README](README.md#development) gives the
+versions. CI runs both.
+
 ## Check the AWS deployment files
 
 ```sh
@@ -125,5 +164,17 @@ has never been applied to a real account. The
 - **`make demo` shows a refusal with `Retry-After`.** The service is busy,
   usually because a load test is still draining. Wait a few seconds and run
   it again.
+- **`make demo` or `client/signup.sh` answers "Too many signups".** One
+  client address gets 5 signups at once and one more every 60 seconds. Wait
+  for the time in `Retry-After`.
+- **`client/signup.sh` says that `.env` already holds a caller.** Keep using
+  that caller, or run `client/signup.sh --force` to replace it.
+- **The client scripts answer `401` after `make down`.** `make down` deletes
+  the data, and the caller in `client/.env` with it. Run
+  `client/signup.sh --force`.
+- **A callback ends `dead` with `http_4xx` after the receiver restarted.**
+  The receiver forgets the secrets it learned at signup when it restarts, and
+  then answers `401`. Run `client/signup.sh --force`, then send the request
+  again.
 - **You changed branches or pulled new code.** Run `make up` again. It
   rebuilds the image and applies any new migrations.
