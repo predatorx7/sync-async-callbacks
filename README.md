@@ -127,10 +127,10 @@ client/list.sh async
 client/me.sh                # your limits and the state of your credentials
 ```
 
-`client/signup.sh` calls `POST /signup`, which needs no API key. It writes
-the new API key and webhook secret to `client/.env`, and gives the secret to
-the local receiver so that the receiver can verify your callbacks. The other
-scripts read `client/.env`.
+`client/signup.sh` keeps the API key in `client/.env` when it still works.
+If it doesn't, the script calls `POST /signup`, which needs no API key, and
+writes the new API key and webhook secret to `client/.env`. The other scripts
+read that file, and each one prints the `curl` command that it runs.
 
 `client/async.sh` answers like this:
 
@@ -355,8 +355,7 @@ The service writes structured JSON logs. OpenTelemetry tracing and metrics are
 built in and off by default. To turn them on with a local Grafana:
 
 ```sh
-OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318 \
-  docker compose --profile load --profile observability up -d --build
+make up-otel
 ```
 
 Open Grafana at <http://localhost:3000>. One trace follows an async request

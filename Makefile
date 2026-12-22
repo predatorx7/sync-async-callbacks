@@ -1,10 +1,13 @@
-.PHONY: up up-cdc down logs demo check test load load-spike report openapi sqlc sqlc-check migration migrate schema-check deploy-check
+.PHONY: up up-cdc up-otel down logs demo check test load load-spike report openapi sqlc sqlc-check migration migrate schema-check deploy-check
 
 up:            ## Build and start the API, both workers, Postgres, and Redis.
 	docker compose --profile load up --build -d
 
 up-cdc:        ## Like up, but jobs travel through Debezium and Kafka (JOB_TRANSPORT=cdc).
 	JOB_TRANSPORT=cdc docker compose --profile cdc --profile load up --build -d
+
+up-otel:       ## Like up, plus traces and metrics in Grafana at http://localhost:3000.
+	OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318 docker compose --profile load --profile observability up --build -d
 
 down:          ## Stop everything and delete the data.
 	docker compose --profile load --profile cdc --profile observability down -v

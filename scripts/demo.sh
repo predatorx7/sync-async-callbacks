@@ -14,16 +14,8 @@ set_env() { # set_env NAME value: replaces or adds one line in client/.env
   mv client/.env.tmp client/.env && chmod 600 client/.env
 }
 
-step "1. Sign up: get an API key and a webhook secret"
-[[ -f client/.env ]] && source client/.env
-status=$(curl -s -o /dev/null -w '%{http_code}' \
-  -H "Authorization: Bearer $API_KEY" "${API_URL:-http://localhost:8000}/me")
-if [[ "$status" == 200 ]]; then
-  echo "client/.env already holds a caller that works. Using it."
-else
-  client/signup.sh --force || exit 1
-  echo "Saved the API key and the webhook secret in client/.env."
-fi
+step "1. Sign up: get an API key and a webhook secret, unless client/.env has them"
+client/signup.sh || exit 1
 pause
 
 step "2. Sync: the result comes back in the response"
@@ -38,6 +30,9 @@ if [[ -n "$address" ]]; then
   set_env CALLBACK_URL "${address%/}/cb"
 else
   set_env CALLBACK_URL "http://receiver:9000/cb"
+  # The test receiver needs this caller's secret to check the signature.
+  source client/.env
+  curl -s -X POST localhost:9000/admin/secrets -d "{\"secret\": \"$WEBHOOK_SECRET\"}" > /dev/null
 fi
 rm -f client/.callback.json
 
@@ -49,7 +44,7 @@ pause
 
 step "5. The trace: the job, then every callback attempt"
 for _ in $(seq 60); do
-  delivery=$(client/get.sh "$id" | jq -r .delivery.status)
+  delivery=$(client/get.sh "$id" 2> /dev/null | jq -r .delivery.status)
   [[ "$delivery" == delivered || "$delivery" == dead ]] && break
   sleep 1
 done
@@ -67,6 +62,7 @@ pause
 
 step "7. Abuse: a callback URL at a private address is refused"
 source client/.env
+set -v # print the command that runs next
 curl -s -X POST "$API_URL/async" \
   -H "Authorization: Bearer $API_KEY" \
   -H 'Content-Type: application/json' \
@@ -76,6 +72,7 @@ curl -s -X POST "$API_URL/async" \
     "iterations": 1,
     "callback_url": "https://169.254.169.254/latest/meta-data/"
   }' | jq
+set +v
 pause
 
 step "8. Load test: a steady 300 requests per second (about 2 minutes)"

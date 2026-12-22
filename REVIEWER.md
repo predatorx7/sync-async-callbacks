@@ -62,10 +62,10 @@ client/list.sh async
 client/me.sh               # your limits and the state of your credentials
 ```
 
-Run `client/signup.sh` first. It calls `POST /signup`, writes the new API key
-and webhook secret to `client/.env`, and gives the secret to the local
-receiver. The other scripts read that file. To replace the caller, run
-`client/signup.sh --force`.
+Run `client/signup.sh` first. If `client/.env` already holds an API key that
+works, it keeps it. If not, it calls `POST /signup` and writes the new API
+key and webhook secret to `client/.env`. The other scripts read that file.
+Each script prints the `curl` command that it runs.
 
 To see a rotation, run these in order:
 
@@ -121,9 +121,13 @@ make up-cdc
 Send traces and metrics to a local Grafana at <http://localhost:3000>:
 
 ```sh
-OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm:4318 \
-  docker compose --profile load --profile observability up -d --build
+make up-otel
 ```
+
+Then run `make demo` as usual. In Grafana, open **Explore**, choose
+**Tempo**, and search for recent traces: one trace follows an async request
+from the API, through the job, to the callback attempt. The **Callbacks**
+dashboard shows the metrics.
 
 The [README](README.md#opt-in-features) explains when each mode is worth
 turning on.
@@ -177,14 +181,13 @@ has never been applied to a real account. The
 - **`make demo` or `client/signup.sh` answers "Too many signups".** One
   client address gets 5 signups at once and one more every 60 seconds. Wait
   for the time in `Retry-After`.
-- **`client/signup.sh` says that `.env` already holds a caller.** Keep using
-  that caller, or run `client/signup.sh --force` to replace it.
 - **The client scripts answer `401` after `make down`.** `make down` deletes
   the data, and the caller in `client/.env` with it. Run
-  `client/signup.sh --force`.
-- **A callback ends `dead` with `http_4xx` after the receiver restarted.**
-  The receiver forgets the secrets it learned at signup when it restarts, and
-  then answers `401`. Run `client/signup.sh --force`, then send the request
-  again.
+  `client/signup.sh`.
+- **A callback to the built-in test receiver ends `dead` with `http_4xx`.**
+  That receiver answers `401` until it knows your webhook secret. `make demo`
+  gives it the secret when you choose the built-in receiver. To do it by
+  hand, see the receiver's `POST /admin/secrets` in
+  [the load guide](load/README.md).
 - **You changed branches or pulled new code.** Run `make up` again. It
   rebuilds the image and applies any new migrations.
