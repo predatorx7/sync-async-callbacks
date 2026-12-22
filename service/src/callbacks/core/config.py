@@ -43,6 +43,18 @@ class Settings(BaseSettings):
     max_text_chars: int = 4096
     max_url_chars: int = 2048
 
+    # Signup. POST /signup needs no API key, so it's off unless a deployment
+    # turns it on. One client address gets signup_burst signups at once, and
+    # one more every signup_refill_s seconds. The address is the peer of the
+    # connection. Behind a load balancer, start uvicorn with
+    # FORWARDED_ALLOW_IPS set to the balancer's addresses, so that the peer
+    # is the client from X-Forwarded-For and not the balancer.
+    signup_enabled: bool = False
+    signup_burst: int = 5
+    signup_refill_s: float = 60.0
+    # The longest time a rotated key or secret can stay valid.
+    max_rotation_overlap_s: int = 7 * 24 * 3600
+
     # Admission
     sync_slot_wait_s: float = 0.2
     queue_delay_target_s: float = 30.0  # /async answers 429 past this

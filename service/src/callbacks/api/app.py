@@ -12,7 +12,7 @@ from scalar_fastapi import (
     get_scalar_api_reference,  # pyright: ignore[reportUnknownVariableType]
 )
 
-from callbacks.api import health, routes_async, routes_requests, routes_sync
+from callbacks.api import health, routes_account, routes_async, routes_requests, routes_sync
 from callbacks.api.auth import seed_api_keys
 from callbacks.api.body_limit import BodyLimitMiddleware
 from callbacks.api.openapi import build_openapi
@@ -33,14 +33,16 @@ One piece of work, two ways to ask for it.
 - `POST /async` queues the work and sends the result to your callback URL,
   signed, with retries.
 
-Every endpoint except the health checks needs an API key, sent as a bearer
-token. Errors use the Problem Details format (RFC 9457) with the media type
+Every endpoint except `POST /signup` and the health checks needs an API key,
+sent as a bearer token. Where signup is on, `POST /signup` gives you a key
+and a webhook secret. Errors use the Problem Details format (RFC 9457) with the media type
 `application/problem+json`.
 """
 
 _TAGS = [
     {"name": "Work", "description": "Submit work, inline or as a queued job."},
     {"name": "Requests", "description": "Read your requests and manage callback delivery."},
+    {"name": "Account", "description": "Sign up, and rotate your API key and webhook secret."},
     {"name": "Health", "description": "Probes for load balancers and orchestrators."},
 ]
 
@@ -83,7 +85,7 @@ app = FastAPI(
 )
 app.add_middleware(BodyLimitMiddleware, max_bytes=get_settings().max_body_bytes)
 register_problem_handlers(app)
-for module in (routes_sync, routes_async, routes_requests, health):
+for module in (routes_sync, routes_async, routes_requests, routes_account, health):
     app.include_router(module.router)
 
 # Telemetry is set up at import: the tracing middleware can't be added once

@@ -32,7 +32,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 ENDPOINT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 
-RefusalReason = Literal["rate_limited", "queue_delay", "caller_quota", "sync_busy"]
+RefusalReason = Literal[
+    "rate_limited", "queue_delay", "caller_quota", "sync_busy", "signup_rate_limited"
+]
 
 # The name that sqlc puts at the top of every generated statement.
 _QUERY_NAME = re.compile(r"-- name: (\w+)")

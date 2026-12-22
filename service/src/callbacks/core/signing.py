@@ -41,6 +41,15 @@ def sign(secret: str, message_id: str, timestamp: int, body: bytes) -> str:
     return f"{SIGNATURE_VERSION},{base64.b64encode(digest).decode()}"
 
 
+def sign_with_each(secrets: list[str], message_id: str, timestamp: int, body: bytes) -> str:
+    """Returns one header value that holds a signature for each secret, in order.
+
+    While a caller rotates its secret, a callback carries a signature for the
+    new secret and one for the old. A receiver that knows either one accepts it.
+    """
+    return " ".join(sign(secret, message_id, timestamp, body) for secret in secrets)
+
+
 def verify(secret: str, message_id: str, timestamp: int, body: bytes, signature: str) -> bool:
     """Returns whether a ``webhook-signature`` header value matches the message.
 

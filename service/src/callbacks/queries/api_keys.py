@@ -3,6 +3,7 @@
 #   sqlc v1.31.1
 # source: api_keys.sql
 import dataclasses
+import datetime
 from typing import Optional
 import uuid
 
@@ -12,11 +13,34 @@ import sqlalchemy.ext.asyncio
 from callbacks.queries import models
 
 
+CREATE_CALLER = """-- name: create_caller \\:one
+insert into api_keys (name, key_hash, webhook_secret)
+values (:p1, :p2, :p3)
+on conflict (name) do nothing
+returning id, name, rate_per_sec, burst, max_outstanding, created_at
+"""
+
+
+@dataclasses.dataclass()
+class CreateCallerRow:
+    id: uuid.UUID
+    name: str
+    rate_per_sec: int
+    burst: int
+    max_outstanding: int
+    created_at: datetime.datetime
+
+
 GET_ACTIVE_API_KEY = """-- name: get_active_api_key \\:one
 
-select id, name, rate_per_sec, burst, max_outstanding
+select id, name, rate_per_sec, burst, max_outstanding,
+       (key_hash = :p1)\\:\\:boolean as is_current,
+       coalesce(extract(epoch from previous_key_expires_at - now()), 0)\\:\\:float8
+         as previous_key_ttl_s
 from api_keys
-where key_hash = :p1 and revoked_at is null
+where revoked_at is null
+  and (key_hash = :p1
+       or (previous_key_hash = :p1 and previous_key_expires_at > now()))
 """
 
 
@@ -27,6 +51,77 @@ class GetActiveApiKeyRow:
     rate_per_sec: int
     burst: int
     max_outstanding: int
+    is_current: bool
+    previous_key_ttl_s: float
+
+
+GET_CALLER = """-- name: get_caller \\:one
+select id, name, rate_per_sec, burst, max_outstanding, created_at,
+       key_rotated_at, webhook_secret_rotated_at,
+       previous_key_expires_at, previous_webhook_secret_expires_at,
+       coalesce(previous_key_expires_at > now(), false)\\:\\:boolean as previous_key_valid,
+       coalesce(previous_webhook_secret_expires_at > now(), false)\\:\\:boolean
+         as previous_webhook_secret_valid
+from api_keys
+where id = :p1 and revoked_at is null
+"""
+
+
+@dataclasses.dataclass()
+class GetCallerRow:
+    id: uuid.UUID
+    name: str
+    rate_per_sec: int
+    burst: int
+    max_outstanding: int
+    created_at: datetime.datetime
+    key_rotated_at: Optional[datetime.datetime]
+    webhook_secret_rotated_at: Optional[datetime.datetime]
+    previous_key_expires_at: Optional[datetime.datetime]
+    previous_webhook_secret_expires_at: Optional[datetime.datetime]
+    previous_key_valid: bool
+    previous_webhook_secret_valid: bool
+
+
+ROTATE_API_KEY = """-- name: rotate_api_key \\:one
+with old as (
+  select o.id, o.previous_key_hash from api_keys o where o.id = :p3 for update
+)
+update api_keys k
+set previous_key_hash = k.key_hash,
+    previous_key_expires_at = now() + :p1\\:\\:interval,
+    key_hash = :p2,
+    key_rotated_at = now()
+from old
+where k.id = old.id
+returning k.previous_key_hash as replaced_key_hash, old.previous_key_hash as ended_key_hash,
+          k.key_rotated_at, k.previous_key_expires_at
+"""
+
+
+@dataclasses.dataclass()
+class RotateApiKeyRow:
+    replaced_key_hash: Optional[memoryview]
+    ended_key_hash: Optional[memoryview]
+    key_rotated_at: Optional[datetime.datetime]
+    previous_key_expires_at: Optional[datetime.datetime]
+
+
+ROTATE_WEBHOOK_SECRET = """-- name: rotate_webhook_secret \\:one
+update api_keys
+set previous_webhook_secret = webhook_secret,
+    previous_webhook_secret_expires_at = now() + :p1\\:\\:interval,
+    webhook_secret = :p2,
+    webhook_secret_rotated_at = now()
+where id = :p3
+returning webhook_secret_rotated_at, previous_webhook_secret_expires_at
+"""
+
+
+@dataclasses.dataclass()
+class RotateWebhookSecretRow:
+    webhook_secret_rotated_at: Optional[datetime.datetime]
+    previous_webhook_secret_expires_at: Optional[datetime.datetime]
 
 
 UPSERT_API_KEY = """-- name: upsert_api_key \\:exec
@@ -48,6 +143,19 @@ class AsyncQuerier:
     def __init__(self, conn: sqlalchemy.ext.asyncio.AsyncConnection):
         self._conn = conn
 
+    async def create_caller(self, *, name: str, key_hash: memoryview, webhook_secret: str) -> Optional[CreateCallerRow]:
+        row = (await self._conn.execute(sqlalchemy.text(CREATE_CALLER), {"p1": name, "p2": key_hash, "p3": webhook_secret})).first()
+        if row is None:
+            return None
+        return CreateCallerRow(
+            id=row[0],
+            name=row[1],
+            rate_per_sec=row[2],
+            burst=row[3],
+            max_outstanding=row[4],
+            created_at=row[5],
+        )
+
     async def get_active_api_key(self, *, key_hash: memoryview) -> Optional[GetActiveApiKeyRow]:
         row = (await self._conn.execute(sqlalchemy.text(GET_ACTIVE_API_KEY), {"p1": key_hash})).first()
         if row is None:
@@ -58,6 +166,47 @@ class AsyncQuerier:
             rate_per_sec=row[2],
             burst=row[3],
             max_outstanding=row[4],
+            is_current=row[5],
+            previous_key_ttl_s=row[6],
+        )
+
+    async def get_caller(self, *, id: uuid.UUID) -> Optional[GetCallerRow]:
+        row = (await self._conn.execute(sqlalchemy.text(GET_CALLER), {"p1": id})).first()
+        if row is None:
+            return None
+        return GetCallerRow(
+            id=row[0],
+            name=row[1],
+            rate_per_sec=row[2],
+            burst=row[3],
+            max_outstanding=row[4],
+            created_at=row[5],
+            key_rotated_at=row[6],
+            webhook_secret_rotated_at=row[7],
+            previous_key_expires_at=row[8],
+            previous_webhook_secret_expires_at=row[9],
+            previous_key_valid=row[10],
+            previous_webhook_secret_valid=row[11],
+        )
+
+    async def rotate_api_key(self, *, overlap: datetime.timedelta, key_hash: memoryview, id: uuid.UUID) -> Optional[RotateApiKeyRow]:
+        row = (await self._conn.execute(sqlalchemy.text(ROTATE_API_KEY), {"p1": overlap, "p2": key_hash, "p3": id})).first()
+        if row is None:
+            return None
+        return RotateApiKeyRow(
+            replaced_key_hash=row[0],
+            ended_key_hash=row[1],
+            key_rotated_at=row[2],
+            previous_key_expires_at=row[3],
+        )
+
+    async def rotate_webhook_secret(self, *, overlap: datetime.timedelta, webhook_secret: str, id: uuid.UUID) -> Optional[RotateWebhookSecretRow]:
+        row = (await self._conn.execute(sqlalchemy.text(ROTATE_WEBHOOK_SECRET), {"p1": overlap, "p2": webhook_secret, "p3": id})).first()
+        if row is None:
+            return None
+        return RotateWebhookSecretRow(
+            webhook_secret_rotated_at=row[0],
+            previous_webhook_secret_expires_at=row[1],
         )
 
     async def upsert_api_key(self, *, name: str, key_hash: memoryview, webhook_secret: str, rate_per_sec: Optional[int], burst: Optional[int], max_outstanding: Optional[int]) -> None:

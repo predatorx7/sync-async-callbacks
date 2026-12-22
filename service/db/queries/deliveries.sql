@@ -8,8 +8,12 @@ from claim_deliveries(
 
 -- name: GetCallbackRequest :one
 -- What one callback needs, with the caller's current secret and revocation.
+-- previous_webhook_secret is set only while a rotation's overlap lasts.
 select r.id, r.status, r.digest_hex, r.iterations, r.error, r.callback_url,
-       r.created_at, r.finished_at, r.traceparent, k.webhook_secret, k.revoked_at
+       r.created_at, r.finished_at, r.traceparent, k.webhook_secret, k.revoked_at,
+       k.previous_webhook_secret,
+       coalesce(k.previous_webhook_secret_expires_at > now(), false)::boolean
+         as previous_webhook_secret_valid
 from requests r
 join api_keys k on k.id = r.api_key_id
 where r.id = sqlc.arg(id);

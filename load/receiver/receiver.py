@@ -2,6 +2,10 @@
 
 Verifies Standard Webhooks signatures, records when each callback arrives, and
 can misbehave on demand so you can watch the sender's retry logic.
+
+The receiver knows the webhook secrets in the WEBHOOK_SECRETS environment
+variable (comma-separated, can be empty), plus every secret that you add
+while it runs with POST /admin/secrets. A restart forgets the added ones.
 """
 
 import asyncio
@@ -18,8 +22,6 @@ from typing import Any
 
 from aiohttp import web
 
-# Demo secrets from .env.example. They protect nothing.
-DEFAULT_SECRETS = "whsec_ZGVtby1zZWNyZXQtb25l,whsec_ZGVtby1zZWNyZXQtdHdv"
 MAX_TIMESTAMP_SKEW_S = 300
 SLOW_DELAY_S = 15.0  # Longer than the sender's 10 s timeout.
 MODES = ("ok", "fail", "slow", "flaky")
@@ -48,7 +50,7 @@ def load_keys(raw: str) -> list[bytes]:
     for item in raw.split(","):
         item = item.strip()
         if item:
-            keys.append(base64.b64decode(item.removeprefix("whsec_")))
+            keys.append(base64.b64decode(item.removeprefix("whsec_"), validate=True))
     return keys
 
 
@@ -94,11 +96,12 @@ async def handle_callback(request: web.Request) -> web.Response:
 
     body = await request.read()
     msg_id = request.headers.get("webhook-id", "")
+    signature = request.headers.get("webhook-signature", "")
     ok = signature_ok(
         request.app["keys"],
         msg_id,
         request.headers.get("webhook-timestamp", ""),
-        request.headers.get("webhook-signature", ""),
+        signature,
         body,
     )
     payload = parse_body(body)
@@ -120,6 +123,8 @@ async def handle_callback(request: web.Request) -> web.Response:
             "status": payload.get("status"),
             "duplicate": duplicate,
             "signature_ok": ok,
+            # Two while the sender rotates its secret, otherwise one.
+            "signatures": len(signature.split()),
         },
     )
     return web.Response(status=204 if ok else 401)
@@ -136,6 +141,21 @@ async def handle_mode(request: web.Request) -> web.Response:
     return web.json_response({"mode": mode})
 
 
+async def handle_add_secret(request: web.Request) -> web.Response:
+    """Add one webhook secret. Callbacks signed with it verify from now on."""
+    try:
+        added = load_keys((await request.json())["secret"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        added = []
+    if len(added) != 1 or not added[0]:
+        error = 'send {"secret": "whsec_<base64>"}'
+        return web.json_response({"error": error}, status=400)
+    keys: list[bytes] = request.app["keys"]
+    if added[0] not in keys:
+        keys.append(added[0])
+    return web.json_response({"secrets": len(keys)})
+
+
 async def handle_stats(request: web.Request) -> web.Response:
     state: State = request.app["state"]
     return web.json_response(
@@ -150,6 +170,7 @@ async def handle_stats(request: web.Request) -> web.Response:
 
 
 async def handle_reset(request: web.Request) -> web.Response:
+    """Clear the counters and the results file. The secrets stay."""
     request.app["state"].reset()
     request.app["results_file"].write_text("")
     return web.json_response({"reset": True})
@@ -158,7 +179,7 @@ async def handle_reset(request: web.Request) -> web.Response:
 def make_app() -> web.Application:
     app = web.Application()
     app["state"] = State()
-    app["keys"] = load_keys(os.environ.get("WEBHOOK_SECRETS", DEFAULT_SECRETS))
+    app["keys"] = load_keys(os.environ.get("WEBHOOK_SECRETS", ""))
     results_file = Path(os.environ.get("RESULTS_FILE", "/results/callbacks.jsonl"))
     results_file.parent.mkdir(parents=True, exist_ok=True)
     results_file.touch()
@@ -167,6 +188,7 @@ def make_app() -> web.Application:
         [
             web.post("/cb", handle_callback),
             web.post("/admin/mode", handle_mode),
+            web.post("/admin/secrets", handle_add_secret),
             web.get("/admin/stats", handle_stats),
             web.post("/admin/reset", handle_reset),
         ]

@@ -24,6 +24,7 @@ STRICT_KEY = f"key-{secrets.token_urlsafe(16)}"
 
 # The app reads its settings once, at import. Set them before that happens.
 os.environ["SEED_API_KEYS"] = f"{MAIN_NAME}:{MAIN_KEY}:whsec_dGVzdC1zZWNyZXQ="
+os.environ["SIGNUP_ENABLED"] = "true"
 
 from callbacks.api.app import app  # noqa: E402
 from callbacks.core.config import get_settings  # noqa: E402
@@ -56,8 +57,9 @@ def _key_hash(api_key: str) -> bytes:
 def _delete_own_data() -> None:
     settings = get_settings()
     with psycopg.connect(settings.database_url) as conn:
+        # Callers that a test signs up carry the run ID in their names too.
         rows = conn.execute(
-            "select id from api_keys where name = any(%s)", ([MAIN_NAME, STRICT_NAME],)
+            "select id from api_keys where name like %s", (f"test-api-%{RUN_ID}%",)
         ).fetchall()
         ids = [row[0] for row in rows]
         for statement in _DELETE_OWN_ROWS:

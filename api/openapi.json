@@ -3,7 +3,7 @@
   "info": {
     "title": "Callbacks API",
     "summary": "Run a piece of work inline, or queue it and get a signed callback.",
-    "description": "\nOne piece of work, two ways to ask for it.\n\n- `POST /sync` runs the work and returns the result in the response.\n- `POST /async` queues the work and sends the result to your callback URL,\n  signed, with retries.\n\nEvery endpoint except the health checks needs an API key, sent as a bearer\ntoken. Errors use the Problem Details format (RFC 9457) with the media type\n`application/problem+json`.\n",
+    "description": "\nOne piece of work, two ways to ask for it.\n\n- `POST /sync` runs the work and returns the result in the response.\n- `POST /async` queues the work and sends the result to your callback URL,\n  signed, with retries.\n\nEvery endpoint except `POST /signup` and the health checks needs an API key,\nsent as a bearer token. Where signup is on, `POST /signup` gives you a key\nand a webhook secret. Errors use the Problem Details format (RFC 9457) with the media type\n`application/problem+json`.\n",
     "version": "0.1.0"
   },
   "paths": {
@@ -570,6 +570,289 @@
         }
       }
     },
+    "/signup": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "summary": "Create a caller and get its credentials",
+        "description": "Creates a caller with the default limits. Needs no API key.\n\nThe response is the only place where the API key and the webhook secret\nappear, so store both. Send the API key as a bearer token to every other\nendpoint, and use the webhook secret to verify the callbacks you receive.\n\nThe number of signups from one client address is limited. A deployment\ncan turn signup off, and the endpoint then answers `404`.",
+        "operationId": "sign_up_signup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignupRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewCaller"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Signup is turned off on this deployment.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body is larger than the limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid. The `errors` member lists each invalid field.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "This client address created too many callers. Wait for the time in the `Retry-After` header.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The signup limit can't be checked, so no caller is created. Retry later.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/me": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "summary": "Show your caller record",
+        "description": "Returns your name, your limits, and the state of your credentials.\n\nThe response never holds a key or a secret. After a rotation, it shows\nuntil when the replaced key or secret stays valid.",
+        "operationId": "show_me_me_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallerInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, or revoked.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests. Wait for the time in the `Retry-After` header.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKey": []
+          }
+        ]
+      }
+    },
+    "/me/api-key/rotate": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "summary": "Replace your API key",
+        "description": "Returns a new API key. The response is the only place where it appears.\n\nThe key you rotate away from keeps working for `expire_previous_in_s`\nseconds (one day unless you say otherwise), so you can deploy the new key\nwithout downtime. Send `0` to end it at once, for example after a leak.\n\nOnly one replaced key stays valid at a time. If you rotate again during\nthe overlap, the key from before the earlier rotation stops working at once.",
+        "operationId": "rotate_api_key_me_api_key_rotate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotatedApiKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, or revoked.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body is larger than the limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid. The `errors` member lists each invalid field.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests. Wait for the time in the `Retry-After` header.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKey": []
+          }
+        ]
+      }
+    },
+    "/me/webhook-secret/rotate": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "summary": "Replace your webhook secret",
+        "description": "Returns a new webhook secret. The response is the only place where it appears.\n\nFor `expire_previous_in_s` seconds (one day unless you say otherwise),\nevery callback carries two signatures in its `webhook-signature` header,\nseparated by a space: first one made with the new secret, then one made\nwith the secret you rotate away from. Your receiver accepts a callback\nwhen either one matches, so you can switch secrets without losing\ncallbacks. The rotation also applies to callbacks that are already queued.\n\nOnly one replaced secret stays in use at a time.",
+        "operationId": "rotate_webhook_secret_me_webhook_secret_rotate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotatedWebhookSecret"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, or revoked.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body is larger than the limit.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid. The `errors` member lists each invalid field.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests. Wait for the time in the `Retry-After` header.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ApiKey": []
+          }
+        ]
+      }
+    },
     "/healthz": {
       "get": {
         "tags": [
@@ -710,6 +993,105 @@
         ],
         "title": "Attempt"
       },
+      "CallerInfo": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "examples": [
+              "billing-service-1a2b3c4d"
+            ]
+          },
+          "rate_per_sec": {
+            "type": "integer",
+            "title": "Rate Per Sec",
+            "description": "Rate-limit tokens added per second."
+          },
+          "burst": {
+            "type": "integer",
+            "title": "Burst",
+            "description": "The most rate-limit tokens the caller can save up."
+          },
+          "max_outstanding": {
+            "type": "integer",
+            "title": "Max Outstanding",
+            "description": "The most async requests that can be unfinished or undelivered at once."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "key_rotated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Rotated At",
+            "description": "When the API key was last rotated. Null if never."
+          },
+          "webhook_secret_rotated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Secret Rotated At",
+            "description": "When the webhook secret was last rotated. Null if never."
+          },
+          "previous_api_key_valid_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Api Key Valid Until",
+            "description": "Set while the API key from before the last rotation still authenticates. Null when no previous key is valid."
+          },
+          "previous_webhook_secret_valid_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Webhook Secret Valid Until",
+            "description": "Set while callbacks are also signed with the webhook secret from before the last rotation. Null when only the current secret signs."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "rate_per_sec",
+          "burst",
+          "max_outstanding",
+          "created_at"
+        ],
+        "title": "CallerInfo",
+        "description": "A caller's own record. It never holds a key or a secret."
+      },
       "Delivery": {
         "properties": {
           "status": {
@@ -803,6 +1185,70 @@
           "async"
         ],
         "title": "Mode"
+      },
+      "NewCaller": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "examples": [
+              "billing-service-1a2b3c4d"
+            ]
+          },
+          "rate_per_sec": {
+            "type": "integer",
+            "title": "Rate Per Sec",
+            "description": "Rate-limit tokens added per second."
+          },
+          "burst": {
+            "type": "integer",
+            "title": "Burst",
+            "description": "The most rate-limit tokens the caller can save up."
+          },
+          "max_outstanding": {
+            "type": "integer",
+            "title": "Max Outstanding",
+            "description": "The most async requests that can be unfinished or undelivered at once."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "api_key": {
+            "type": "string",
+            "title": "Api Key",
+            "description": "The bearer token for every other endpoint. This response is the only place it appears: the service stores a hash of it.",
+            "examples": [
+              "cb_EXAMPLE-not-a-real-key"
+            ]
+          },
+          "webhook_secret": {
+            "type": "string",
+            "title": "Webhook Secret",
+            "description": "The secret that signs this caller's callbacks. Shown only here.",
+            "examples": [
+              "whsec_ZXhhbXBsZS1zZWNyZXQ="
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "rate_per_sec",
+          "burst",
+          "max_outstanding",
+          "created_at",
+          "api_key",
+          "webhook_secret"
+        ],
+        "title": "NewCaller"
       },
       "Redelivery": {
         "properties": {
@@ -1080,6 +1526,78 @@
         ],
         "title": "RequestSummary"
       },
+      "RotatedApiKey": {
+        "properties": {
+          "api_key": {
+            "type": "string",
+            "title": "Api Key",
+            "description": "The new API key. This response is the only place it appears.",
+            "examples": [
+              "cb_EXAMPLE-not-a-real-key"
+            ]
+          },
+          "key_rotated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Key Rotated At"
+          },
+          "previous_api_key_valid_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Api Key Valid Until",
+            "description": "Until when the replaced key authenticates. Null if it ended."
+          }
+        },
+        "type": "object",
+        "required": [
+          "api_key",
+          "key_rotated_at"
+        ],
+        "title": "RotatedApiKey"
+      },
+      "RotatedWebhookSecret": {
+        "properties": {
+          "webhook_secret": {
+            "type": "string",
+            "title": "Webhook Secret",
+            "description": "The new webhook secret. This response is the only place it appears.",
+            "examples": [
+              "whsec_ZXhhbXBsZS1zZWNyZXQ="
+            ]
+          },
+          "webhook_secret_rotated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Webhook Secret Rotated At"
+          },
+          "previous_webhook_secret_valid_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Webhook Secret Valid Until",
+            "description": "Until when callbacks also carry a signature made with the replaced secret. Null if it ended."
+          }
+        },
+        "type": "object",
+        "required": [
+          "webhook_secret",
+          "webhook_secret_rotated_at"
+        ],
+        "title": "RotatedWebhookSecret"
+      },
       "Status": {
         "type": "string",
         "enum": [
@@ -1284,6 +1802,52 @@
         "title": "Problem",
         "type": "object"
       },
+      "RotateRequest": {
+        "additionalProperties": false,
+        "description": "How long the credential that's replaced stays valid.",
+        "properties": {
+          "expire_previous_in_s": {
+            "default": 86400,
+            "description": "The number of seconds the replaced credential stays valid. `0` ends it at once.",
+            "examples": [
+              3600
+            ],
+            "maximum": 604800,
+            "minimum": 0,
+            "title": "Expire Previous In S",
+            "type": "integer"
+          }
+        },
+        "title": "RotateRequest",
+        "type": "object"
+      },
+      "SignupRequest": {
+        "additionalProperties": false,
+        "description": "What a new caller can choose. Every field is optional.",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A label for the caller. The service adds a random suffix to it, so two callers can ask for the same name. Left out, the service picks one.",
+            "examples": [
+              "billing-service"
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "SignupRequest",
+        "type": "object"
+      },
       "SyncRequest": {
         "additionalProperties": false,
         "description": "The input of the work.",
@@ -1344,6 +1908,10 @@
     {
       "name": "Requests",
       "description": "Read your requests and manage callback delivery."
+    },
+    {
+      "name": "Account",
+      "description": "Sign up, and rotate your API key and webhook secret."
     },
     {
       "name": "Health",

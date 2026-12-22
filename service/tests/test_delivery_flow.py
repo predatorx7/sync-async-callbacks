@@ -9,6 +9,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import timedelta
 from typing import Any, LiteralString
 
 import psycopg
@@ -19,8 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from callbacks.core import work
 from callbacks.core.config import Settings, get_settings
-from callbacks.core.db import create_engine
-from callbacks.core.signing import verify
+from callbacks.core.db import connect, create_engine
+from callbacks.core.signing import sign, verify
+from callbacks.queries import api_keys
 from callbacks.workers.compute import ComputeWorker
 from callbacks.workers.delivery import DeliveryWorker, create_session
 
@@ -237,6 +239,55 @@ async def test_callback_arrives_signed_with_the_right_digest(
     assert payload["status"] == "succeeded"
     assert payload["result"] == {"digest_hex": KNOWN_DIGEST, "iterations": 100000}
     assert payload["error"] is None
+
+
+async def test_rotated_secret_signs_with_both_secrets_until_the_overlap_ends(
+    db: Db,
+    receiver: Receiver,
+    engine: AsyncEngine,
+    api_key_id: uuid.UUID,
+    compute: ComputeWorker,
+    delivery: DeliveryWorker,
+) -> None:
+    new_secret = "whsec_cm90YXRlZC1zZWNyZXQ="  # noqa: S105 - a test value
+    url = f"http://localhost:{receiver.port}/ok"
+
+    async def deliver(request_id: uuid.UUID) -> tuple[list[str], list[bool]]:
+        """Delivers the job. Returns its signatures, and whether each secret verifies it."""
+        await compute_job(db, compute, request_id)
+        await deliver_until(db, delivery, request_id, "delivered", "dead")
+        [(_, headers, _)] = receiver.calls_for(request_id)
+        message = _message(receiver, request_id)
+        signature = headers["webhook-signature"]
+        return signature.split(), [
+            verify(secret, *message, signature) for secret in (new_secret, WEBHOOK_SECRET)
+        ]
+
+    # This job is queued before the rotation: the rotation must still apply to it.
+    queued_before = await insert_job(db, api_key_id, url)
+    async with connect(engine) as conn:
+        await api_keys.AsyncQuerier(conn).rotate_webhook_secret(
+            id=api_key_id, webhook_secret=new_secret, overlap=timedelta(hours=1)
+        )
+    signatures, verified = await deliver(queued_before)
+    assert len(signatures) == 2
+    assert verified == [True, True]
+    # The current secret's signature comes first.
+    assert signatures[0] == sign(new_secret, *_message(receiver, queued_before))
+
+    await db.execute(
+        "update api_keys set previous_webhook_secret_expires_at = now() - interval '1 second'"
+        " where id = %s",
+        (api_key_id,),
+    )
+    signatures, verified = await deliver(await insert_job(db, api_key_id, url))
+    assert len(signatures) == 1
+    assert verified == [True, False]
+
+
+def _message(receiver: Receiver, request_id: uuid.UUID) -> tuple[str, int, bytes]:
+    [(_, headers, body)] = receiver.calls_for(request_id)
+    return headers["webhook-id"], int(headers["webhook-timestamp"]), body
 
 
 async def test_503_then_200_is_retried_and_delivered(

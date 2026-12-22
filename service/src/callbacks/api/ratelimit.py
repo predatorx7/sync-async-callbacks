@@ -1,5 +1,9 @@
-"""A token bucket per API key, kept in Redis so that every API process shares it."""
+"""Token buckets kept in Redis, so that every API process shares them.
 
+There is one bucket per API key, and one per client address for signup.
+"""
+
+import ipaddress
 import math
 from typing import cast
 
@@ -82,6 +86,57 @@ async def enforce_rate_limit(res: Resources, key: ApiKey, tokens: int = 1) -> No
     allowed, retry_ms = cast(tuple[int, int], reply)
     if not allowed:
         raise _rate_limited(key, max(1, math.ceil(retry_ms / 1000)))
+
+
+def _signup_bucket(address: str | None) -> str:
+    """Returns the bucket for a client address.
+
+    One IPv6 customer usually holds a whole /64 network, so all of its
+    addresses share a bucket. A connection without a peer address, such as
+    one over a Unix socket, shares one bucket with all others like it.
+    """
+    try:
+        ip = ipaddress.ip_address(address or "")
+    except ValueError:
+        return "rl:signup:unknown"
+    if isinstance(ip, ipaddress.IPv6Address):
+        return f"rl:signup:{ipaddress.ip_network((ip, 64), strict=False).network_address}"
+    return f"rl:signup:{ip}"
+
+
+async def enforce_signup_limit(res: Resources, address: str | None) -> None:
+    """Takes one signup token from the address's bucket, or raises a problem.
+
+    Unlike the limit per API key, this one fails closed: when Redis can't be
+    reached, the answer is a 503 problem. Signup needs no API key, so this
+    bucket is the only bound on how fast strangers can create callers.
+    """
+    settings = get_settings()
+    try:
+        reply = await res.rate_limit_script(
+            keys=[_signup_bucket(address)],
+            args=[1 / settings.signup_refill_s, settings.signup_burst, 1],
+        )
+    except RedisError as exc:
+        log.warning("signup_limit_unavailable", error=type(exc).__name__)
+        raise ProblemError(
+            503,
+            "signup-unavailable",
+            "Signup is unavailable right now",
+            "The service can't check the signup limit. Retry later.",
+            headers={"Retry-After": "5"},
+        ) from None
+    allowed, retry_ms = cast(tuple[int, int], reply)
+    if not allowed:
+        count_refusal("signup_rate_limited")
+        raise ProblemError(
+            429,
+            "signup-rate-limited",
+            "Too many signups",
+            f"One client address can create {settings.signup_burst} callers at once, and "
+            f"one more every {settings.signup_refill_s:g} seconds.",
+            headers={"Retry-After": str(max(1, math.ceil(retry_ms / 1000)))},
+        )
 
 
 def _rate_limited(key: ApiKey, retry_after_s: int) -> ProblemError:

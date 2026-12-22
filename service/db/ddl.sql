@@ -9,6 +9,12 @@ create type delivery_status as enum
   ('pending', 'in_flight', 'retry_scheduled', 'delivered', 'dead');
 
 -- A caller. Only a SHA-256 hash of the API key is stored.
+--
+-- A rotation moves the current key or secret to its "previous" column, where
+-- it stays valid until its expiry time. One row per caller with one previous
+-- slot is the smallest schema that gives a rotation an overlap period. The
+-- cost: a second rotation during the overlap replaces the previous slot, so
+-- it ends the older credential at once.
 create table api_keys (
   id               uuid primary key default uuidv7(),
   name             text not null unique,
@@ -18,8 +24,18 @@ create table api_keys (
   burst            integer not null default 100,
   max_outstanding  integer not null default 2000,  -- fair-share cap
   created_at       timestamptz not null default now(),
-  revoked_at       timestamptz
+  revoked_at       timestamptz,
+  previous_key_hash                   bytea,  -- still accepted until its expiry
+  previous_key_expires_at             timestamptz,
+  previous_webhook_secret             text,   -- still signs until its expiry
+  previous_webhook_secret_expires_at  timestamptz,
+  key_rotated_at                      timestamptz,
+  webhook_secret_rotated_at           timestamptz
 );
+
+-- Authentication looks a key up by either hash.
+create index api_keys_previous_key_hash on api_keys (previous_key_hash)
+  where previous_key_hash is not null;
 
 -- One row per request. For async requests, the row is also the job:
 -- workers claim it with a lease.

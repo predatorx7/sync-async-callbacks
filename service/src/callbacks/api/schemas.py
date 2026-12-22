@@ -166,3 +166,106 @@ class Redelivery(BaseModel):
 
 class Health(BaseModel):
     status: str
+
+
+class SignupRequest(BaseModel):
+    """What a new caller can choose. Every field is optional."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=40,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            description="A label for the caller. The service adds a random suffix to it, "
+            "so two callers can ask for the same name. Left out, the service picks one.",
+            examples=["billing-service"],
+        ),
+    ] = None
+
+
+class CallerRecord(BaseModel):
+    id: UUID
+    name: str = Field(examples=["billing-service-1a2b3c4d"])
+    rate_per_sec: int = Field(description="Rate-limit tokens added per second.")
+    burst: int = Field(description="The most rate-limit tokens the caller can save up.")
+    max_outstanding: int = Field(
+        description="The most async requests that can be unfinished or undelivered at once."
+    )
+    created_at: datetime
+
+
+class NewCaller(CallerRecord):
+    api_key: str = Field(
+        description="The bearer token for every other endpoint. This response is the only "
+        "place it appears: the service stores a hash of it.",
+        examples=["cb_EXAMPLE-not-a-real-key"],
+    )
+    webhook_secret: str = Field(
+        description="The secret that signs this caller's callbacks. Shown only here.",
+        examples=["whsec_ZXhhbXBsZS1zZWNyZXQ="],
+    )
+
+
+class CallerInfo(CallerRecord):
+    """A caller's own record. It never holds a key or a secret."""
+
+    key_rotated_at: datetime | None = Field(
+        default=None, description="When the API key was last rotated. Null if never."
+    )
+    webhook_secret_rotated_at: datetime | None = Field(
+        default=None, description="When the webhook secret was last rotated. Null if never."
+    )
+    previous_api_key_valid_until: datetime | None = Field(
+        default=None,
+        description="Set while the API key from before the last rotation still "
+        "authenticates. Null when no previous key is valid.",
+    )
+    previous_webhook_secret_valid_until: datetime | None = Field(
+        default=None,
+        description="Set while callbacks are also signed with the webhook secret from "
+        "before the last rotation. Null when only the current secret signs.",
+    )
+
+
+class RotateRequest(BaseModel):
+    """How long the credential that's replaced stays valid."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expire_previous_in_s: Annotated[
+        int,
+        Field(
+            ge=0,
+            le=_settings.max_rotation_overlap_s,
+            description="The number of seconds the replaced credential stays valid. "
+            "`0` ends it at once.",
+            examples=[3600],
+        ),
+    ] = 86_400
+
+
+class RotatedApiKey(BaseModel):
+    api_key: str = Field(
+        description="The new API key. This response is the only place it appears.",
+        examples=["cb_EXAMPLE-not-a-real-key"],
+    )
+    key_rotated_at: datetime
+    previous_api_key_valid_until: datetime | None = Field(
+        default=None, description="Until when the replaced key authenticates. Null if it ended."
+    )
+
+
+class RotatedWebhookSecret(BaseModel):
+    webhook_secret: str = Field(
+        description="The new webhook secret. This response is the only place it appears.",
+        examples=["whsec_ZXhhbXBsZS1zZWNyZXQ="],
+    )
+    webhook_secret_rotated_at: datetime
+    previous_webhook_secret_valid_until: datetime | None = Field(
+        default=None,
+        description="Until when callbacks also carry a signature made with the replaced "
+        "secret. Null if it ended.",
+    )

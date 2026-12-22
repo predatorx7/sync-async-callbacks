@@ -185,9 +185,12 @@ _DESCRIPTIONS = {
 }
 
 
-def problem_responses(*statuses: int) -> dict[int | str, dict[str, Any]]:
-    """Returns OpenAPI entries that document the given error statuses."""
+def problem_responses(*statuses: int | tuple[int, str]) -> dict[int | str, dict[str, Any]]:
+    """Returns OpenAPI entries that document the given error statuses.
+
+    A bare status gets the shared description. A ``(status, description)``
+    pair documents a status that means something else on one route.
+    """
     content = {PROBLEM_MEDIA_TYPE: {"schema": {"$ref": "#/components/schemas/Problem"}}}
-    return {
-        status: {"description": _DESCRIPTIONS[status], "content": content} for status in statuses
-    }
+    pairs = [(item, _DESCRIPTIONS[item]) if isinstance(item, int) else item for item in statuses]
+    return {status: {"description": text, "content": content} for status, text in pairs}

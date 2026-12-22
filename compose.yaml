@@ -93,7 +93,10 @@ services:
     build: ./load/receiver
     ports: ["127.0.0.1:9000:9000"]
     environment:
-      WEBHOOK_SECRETS: whsec_ZGVtby1zZWNyZXQtb25l,whsec_ZGVtby1zZWNyZXQtdHdv,whsec_bG9hZC1zZWNyZXQ=
+      # The secret of the seeded "load" caller, which the load tests use. A
+      # caller that signs up adds its own secret with POST /admin/secrets
+      # (client/signup.sh and scripts/demo.sh do).
+      WEBHOOK_SECRETS: whsec_bG9hZC1zZWNyZXQ=
     volumes:
       - ./load/results:/results
 

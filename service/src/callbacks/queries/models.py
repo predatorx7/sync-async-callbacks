@@ -39,6 +39,12 @@ class ApiKey:
     max_outstanding: int
     created_at: datetime.datetime
     revoked_at: Optional[datetime.datetime]
+    previous_key_hash: Optional[memoryview]
+    previous_key_expires_at: Optional[datetime.datetime]
+    previous_webhook_secret: Optional[str]
+    previous_webhook_secret_expires_at: Optional[datetime.datetime]
+    key_rotated_at: Optional[datetime.datetime]
+    webhook_secret_rotated_at: Optional[datetime.datetime]
 
 
 @dataclasses.dataclass()

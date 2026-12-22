@@ -31,7 +31,10 @@ class ClaimDeliveriesRow:
 
 GET_CALLBACK_REQUEST = """-- name: get_callback_request \\:one
 select r.id, r.status, r.digest_hex, r.iterations, r.error, r.callback_url,
-       r.created_at, r.finished_at, r.traceparent, k.webhook_secret, k.revoked_at
+       r.created_at, r.finished_at, r.traceparent, k.webhook_secret, k.revoked_at,
+       k.previous_webhook_secret,
+       coalesce(k.previous_webhook_secret_expires_at > now(), false)\\:\\:boolean
+         as previous_webhook_secret_valid
 from requests r
 join api_keys k on k.id = r.api_key_id
 where r.id = :p1
@@ -51,6 +54,8 @@ class GetCallbackRequestRow:
     traceparent: Optional[str]
     webhook_secret: str
     revoked_at: Optional[datetime.datetime]
+    previous_webhook_secret: Optional[str]
+    previous_webhook_secret_valid: bool
 
 
 RECORD_ATTEMPT = """-- name: record_attempt \\:one
@@ -96,6 +101,8 @@ class AsyncQuerier:
             traceparent=row[8],
             webhook_secret=row[9],
             revoked_at=row[10],
+            previous_webhook_secret=row[11],
+            previous_webhook_secret_valid=row[12],
         )
 
     async def record_attempt(self, *, request_id: uuid.UUID, owner: str, outcome: str, started_at: datetime.datetime, duration_ms: int, http_status: Optional[int], error_kind: Optional[str], next_attempt_at: Optional[datetime.datetime]) -> Optional[bool]:

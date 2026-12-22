@@ -20,7 +20,7 @@ from callbacks.core.backoff import decide_retry, parse_retry_after
 from callbacks.core.config import Settings, check_startup_settings, get_settings
 from callbacks.core.db import DatabaseError, connect, create_engine
 from callbacks.core.logging import configure_logging, get_logger
-from callbacks.core.signing import sign
+from callbacks.core.signing import sign_with_each
 from callbacks.core.telemetry import (
     configure_telemetry,
     delivery_attempts,
@@ -301,7 +301,9 @@ class DeliveryWorker:
             "User-Agent": USER_AGENT,
             "webhook-id": message_id,
             "webhook-timestamp": str(timestamp),
-            "webhook-signature": sign(request.webhook_secret, message_id, timestamp, body),
+            "webhook-signature": sign_with_each(
+                _signing_secrets(request), message_id, timestamp, body
+            ),
         }
         inject_traceparent(headers)
         status: int | None = None
@@ -363,6 +365,18 @@ class DeliveryWorker:
             return bool(recorded)
 
         return await retry_write(write)
+
+
+def _signing_secrets(request: deliveries.GetCallbackRequestRow) -> list[str]:
+    """Returns the caller's secret, then the one it replaced while that one is valid.
+
+    The row is read for every attempt, so a rotation applies to callbacks
+    that were queued before it.
+    """
+    secrets = [request.webhook_secret]
+    if request.previous_webhook_secret_valid and request.previous_webhook_secret:
+        secrets.append(request.previous_webhook_secret)
+    return secrets
 
 
 def _timestamp(value: datetime) -> str:
