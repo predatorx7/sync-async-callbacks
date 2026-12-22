@@ -1,0 +1,66 @@
+# Configuration of the AWS Distro for OpenTelemetry collector that runs next
+# to the application in every task. OpenTofu fills in the $${...} values and
+# passes the result to the collector in AOT_CONFIG_CONTENT.
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        # Only the containers of this task can reach it.
+        endpoint: 127.0.0.1:4318
+
+processors:
+  batch/traces:
+    timeout: 5s
+  batch/metrics:
+    timeout: 10s
+  # Keeps or drops a whole trace by its id, so the collectors of the three
+  # services make the same choice for the same request.
+  probabilistic_sampler:
+    sampling_percentage: ${trace_sample_percent}
+
+exporters:
+  awsxray:
+    region: ${region}
+
+  # Writes each metric as a log event in the CloudWatch embedded metric
+  # format. CloudWatch turns the events into metrics in the namespace below.
+  awsemf:
+    region: ${region}
+    namespace: ${namespace}
+    log_group_name: ${log_group}
+    log_stream_name: ${service}
+    # Only the metrics and dimensions declared below become CloudWatch
+    # metrics. Everything else, such as the HTTP server metrics with a
+    # dimension for each route and status, is dropped: each combination of
+    # dimension values is billed as one custom metric.
+    dimension_rollup_option: NoDimensionRollup
+    # The exporter adds the dimension ${scope_dimension} to every metric. Its
+    # value is the name of the meter in the service, which is "${scope}". The
+    # alarms in autoscaling.tf and observability.tf read the queue metrics
+    # with exactly this dimension.
+    metric_declarations:
+      - dimensions: [[${scope_dimension}]]
+        metric_name_selectors:
+          - '^callbacks\.queue\.oldest_age$'
+          - '^callbacks\.queue\.depth$'
+      - dimensions: [[${scope_dimension}, reason]]
+        metric_name_selectors:
+          - '^callbacks\.requests\.refused$'
+      - dimensions: [[${scope_dimension}, mode]]
+        metric_name_selectors:
+          - '^callbacks\.job\.duration$'
+      - dimensions: [[${scope_dimension}, outcome]]
+        metric_name_selectors:
+          - '^callbacks\.delivery\.attempts$'
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [probabilistic_sampler, batch/traces]
+      exporters: [awsxray]
+    metrics:
+      receivers: [otlp]
+      processors: [batch/metrics]
+      exporters: [awsemf]
